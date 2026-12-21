@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+- **MCP (`anvil-mcp`):**
+  - `cc_build`/`cc_lint` attach a `hint:` note to `'<header>' file not found` for Windows headers that mingw-w64 lacks or keeps elsewhere: D3DKMT kernel-thunk headers (`d3dkmthk.h`, SDK/WDK-only; declare the structs locally, gdi32 exports the functions), WDK headers shipped under `<ddk/...>`, ATL/MFC/`comdef.h`, KMDF `<wdf.h>`, C++/WinRT and DXCore. The agent fixes the code instead of blaming the toolchain.
+
 ## 0.7.3
 Fixes the release binary failing to start on a freshly installed Windows.
 - **Build & CI:**
