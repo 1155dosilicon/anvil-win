@@ -30,7 +30,7 @@ description: Build, test, lint and debug Rust on Windows x86_64 with Anvil (offl
   `clap`, `windows-sys`, `egui`/`eframe`, `reqwest`, `rusqlite`, plus locked
   deps of registered projects). When crates.io is unreachable, Cargo and
   `rust_cargo` (and `rust-analyzer`) switch to offline mode automatically
-  (`ANVIL_OFFLINE=1` forces it). Query available cached crates/versions upfront
+  (`ANVIL_OFFLINE=1` forces it, also in `rust_cargo`'s `env`). Query available cached crates/versions upfront
   with `rust_cargo(action: "cached_crates", package: "serde")`. A missing crate
   fails with "no matching package" -> pick a cached crate or version already in
   `Cargo.lock`.
@@ -66,5 +66,13 @@ description: Build, test, lint and debug Rust on Windows x86_64 with Anvil (offl
 - **MSVC interop**: Rust `cdylib` loads in MSVC apps / Python `ctypes`, and
   MSVC DLLs link from Rust. MSVC **static** `.lib` (`/MD`/`/MT`) will not link
   (`OLDNAMES`, `/GS` cookies, `LIBCMT`) -> ask for a DLL instead.
+- **`bindgen`** needs a `libclang.dll`, which Anvil does not ship ("Unable to find
+  libclang"). Prefer crates with pregenerated bindings or commit the generated
+  file. Otherwise set `LIBCLANG_PATH` to its folder; its major version should match
+  `clang --version`: PyPI's `libclang` 18 handles plain C headers but fails on
+  `<windows.h>` (errors in `mmintrin.h`/`avx512*.h`).
+- **`openssl` with `vendored`** needs a full Perl: Git Bash's lacks modules
+  (`Can't locate Locale/Maketext/Simple.pm`). Prefer `rustls` (`ring` and
+  `aws-lc-rs` build with Anvil) or `native-tls` (Windows SChannel).
 - **Windows paths/newlines**: use `Path::join` and `str::lines()` (`\r\n`);
   use `tempfile::tempdir()` in filesystem tests instead of user profile/Registry.

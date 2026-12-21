@@ -69,6 +69,15 @@ clang -std=c17 -g -O1 -fno-omit-frame-pointer '-fsanitize=address,undefined' mai
   `llvm-dlltool -d vendor.def -l libvendor.a -m i386:x86-64`). MSVC **static**
   `.lib` (`/MD` needs `OLDNAMES`/`__security_cookie`, `/MT` needs `LIBCMT`,
   `/GL` is LTCG) will not link -> ask for a DLL or `/GS- /Zl` without LTCG.
+- **MSVC-style source** needs `-fms-extensions`: without it `__try`/`__except` is
+  an error and `#pragma comment(lib, "x.lib")` is ignored silently (undefined
+  symbols; or pass `-lx`). `__try` only catches faults raised in a function it
+  *calls*: a bad access written directly in the `__try` body still crashes, so
+  move it to an `__attribute__((noinline))` function.
+- **Makefiles**: `cc_build` runs GNU Make. If a recipe needs a missing Unix tool
+  (`touch`, `rm`...), it re-runs with llvm-mingw's busybox on `PATH` and says so in
+  `warnings`. nmake Makefiles (`!include`, "missing separator") do not work: build
+  the sources with `files` or write a `CMakeLists.txt`.
 
 ## Kernel-mode WDM drivers (build/inspect only)
 

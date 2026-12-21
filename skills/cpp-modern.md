@@ -48,7 +48,8 @@ description: Build, lint, sanitize and debug C++20/23 on Windows x86_64 with Anv
   `libclang_rt.asan_dynamic-x86_64.dll`. Run with `run_program(anvil_env: true)`
   or `debug_run` (in shell, prepend `$env:ANVIL_HOME\toolchains\llvm\bin` to `PATH`).
 - **MSVC interop**: MSVC DLLs link via import `.lib`; MSVC static `.lib`
-  (`/MD`/`/MT`/`/GL`) cannot link with Clang/`ld.lld` (see `c-modern` skill).
+  (`/MD`/`/MT`/`/GL`) cannot link with Clang/`ld.lld`. `__try` and
+  `#pragma comment(lib)` need `-fms-extensions` (see `c-modern` skill).
 - **clangd**: requires `compile_commands.json`. `cc_build` (CMake) writes
   `build/compile_commands.json`, which clangd finds on its own; another dir
   (e.g. `build-san`) needs `CompileFlags: { CompilationDatabase: build-san }`
