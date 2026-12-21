@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.3
+Fixes the release binary failing to start on a freshly installed Windows.
+- **Build & CI:**
+  - `anvil-windows-x86_64.exe` is now built with the stack Anvil ships (`llvm-mingw` + Rust `x86_64-pc-windows-gnullvm`) instead of MSVC. The 0.7.2 binary needed `VCRUNTIME140.dll` and did not start (`0xC0000135`) on PCs without the Visual C++ Redistributable.
+  - CI fails when the release binary imports a DLL that a clean Windows does not ship.
+
 ## 0.7.2
 Leaner compact MCP diagnostics, grouped `cc_format` reports, clearer `guide_read` guidance, and documentation/eval polish.
 - **MCP (`anvil-mcp`):**
