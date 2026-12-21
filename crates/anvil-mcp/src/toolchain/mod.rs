@@ -6,6 +6,7 @@
 //! report shape is in `report.rs`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -116,6 +117,15 @@ fn apply_extra_env(cmd: &mut Command, env: &BTreeMap<String, String>) {
     for (k, v) in env {
         cmd.env(k, v);
     }
+}
+
+/// Value `name` has for a child started with the call's `env` on top of this process's
+/// environment (Windows variable names are case-insensitive).
+fn call_env_var(env: &BTreeMap<String, String>, name: &str) -> Option<OsString> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| OsString::from(v))
+        .or_else(|| std::env::var_os(name))
 }
 
 /// Resolve an Anvil-managed tool binary, falling back to `PATH` so MCP works in hybrid environments too.

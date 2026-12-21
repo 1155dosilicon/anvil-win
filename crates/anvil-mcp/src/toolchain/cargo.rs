@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
-use anvil_env::net::{cargo_offline_env, is_network_failure};
+use anvil_env::net::{cargo_offline_reason, is_network_failure};
 
 use crate::diag::{
     absolutize, absolutize_diagnostics, parse_cargo_json_diagnostics, parse_libtest, parse_rustfmt_check,
@@ -16,7 +16,9 @@ use crate::diag::{
 use super::artifacts::{cargo_built_executables, crt_mix_warnings};
 use super::link::{attach_link_notes, retry_or_diagnose_output_lock};
 use super::report::{finish_report, RunParts, ToolchainRunReport};
-use super::{apply_extra_env, full_command, path_fallback_warning, require_tool, CallContext, ToolchainSource};
+use super::{
+    apply_extra_env, call_env_var, full_command, path_fallback_warning, require_tool, CallContext, ToolchainSource,
+};
 
 pub struct CargoRequest {
     pub action: String,
@@ -179,9 +181,15 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         cmd
     };
     let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
-    let offline = cargo.source == ToolchainSource::Anvil && cargo_offline_env(layout, &os_args).is_some();
-    if offline {
-        warnings.push("crates.io is unreachable: ran cargo offline with Anvil's offline crates cache".into());
+    let offline_reason = (cargo.source == ToolchainSource::Anvil)
+        .then(|| cargo_offline_reason(layout, &os_args, |name| call_env_var(&req.env, name)))
+        .flatten();
+    let offline = offline_reason.is_some();
+    if let Some(reason) = offline_reason {
+        warnings.push(format!(
+            "{}: ran cargo offline with Anvil's offline crates cache",
+            reason.describe()
+        ));
     }
 
     let label = match req.action.as_str() {
@@ -194,8 +202,7 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         .map_err(|e| format!("failed to run cargo: {e}"))?;
     // DNS worked but the download failed (proxy, captive portal...): retry offline once.
     let explicit_offline = os_args.iter().any(|a| a == "--offline" || a == "--frozen")
-        || std::env::var_os("CARGO_NET_OFFLINE").is_some()
-        || req.env.contains_key("CARGO_NET_OFFLINE");
+        || call_env_var(&req.env, "CARGO_NET_OFFLINE").is_some();
     let mut used_offline = offline;
     if !out.success() && !offline && !explicit_offline && !ctx.cancelled() && is_network_failure(&out.stderr) {
         warnings.push(

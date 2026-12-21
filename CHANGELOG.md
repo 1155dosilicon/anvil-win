@@ -3,6 +3,12 @@
 ## Unreleased
 - **MCP (`anvil-mcp`):**
   - `cc_build`/`cc_lint` attach a `hint:` note to `'<header>' file not found` for Windows headers that mingw-w64 lacks or keeps elsewhere: D3DKMT kernel-thunk headers (`d3dkmthk.h`, SDK/WDK-only; declare the structs locally, gdi32 exports the functions), WDK headers shipped under `<ddk/...>`, ATL/MFC/`comdef.h`, KMDF `<wdf.h>`, C++/WinRT and DXCore. The agent fixes the code instead of blaming the toolchain.
+  - `rust_cargo` honours `ANVIL_OFFLINE` and proxy variables passed in `env`. They were read from the server's own environment only, so `env: {"ANVIL_OFFLINE": "1"}` still downloaded crates. Forced offline runs now say so instead of "crates.io is unreachable" (also in the `cargo` shim).
+  - Long test failures (`cc_test`, `rust_cargo` test) keep the start and the end of the output instead of only the first 1,500 bytes, drop GoogleTest cases that passed and clip very long lines, so the failed assertion is no longer cut off. CTest statuses no longer carry the test duration.
+  - `debug_run` keeps the first and last 12 frames of backtraces deeper than 40 (`frames_omitted` counts the rest; `verbose: true` returns all) and names crashes LLDB reports only by code, e.g. stack overflow.
+  - `cc_lint` keeps the static-analyzer notes closest to the bug (`Memory is released`) instead of the first 8 branch notes.
+  - Makefile builds that fail on a missing Unix tool (`touch`, `rm`...) re-run once with llvm-mingw's busybox on `PATH`. Makefiles written for `cmd` still run under `cmd`.
+- **Skills:** `-fms-extensions` for `__try`/`#pragma comment(lib)`, nmake Makefiles, `bindgen` without `libclang.dll`, and vendored OpenSSL.
 
 ## 0.7.3
 Fixes the release binary failing to start on a freshly installed Windows.

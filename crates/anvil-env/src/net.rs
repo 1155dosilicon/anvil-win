@@ -107,11 +107,42 @@ pub fn crates_io_reachable(layout: &InstallLayout) -> bool {
     online
 }
 
-/// `CARGO_NET_OFFLINE=true` when Cargo should run offline, honouring explicit choices:
-/// `--offline`/`--frozen` in `args`, a set `CARGO_NET_OFFLINE`, and [`OFFLINE_OVERRIDE_ENV`].
-/// No probe runs when an HTTP proxy is configured (Cargo may reach crates.io through it).
+/// Why Cargo should run offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineReason {
+    /// [`OFFLINE_OVERRIDE_ENV`] asked for it.
+    Forced,
+    /// The crates.io probe failed.
+    Unreachable,
+}
+
+impl OfflineReason {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Forced => "ANVIL_OFFLINE is set",
+            Self::Unreachable => "crates.io is unreachable",
+        }
+    }
+}
+
+/// `CARGO_NET_OFFLINE=true` when Cargo should run offline (see [`cargo_offline_reason`]).
 pub fn cargo_offline_env(layout: &InstallLayout, args: &[OsString]) -> Option<(String, OsString)> {
-    if args.iter().any(|a| a == "--offline" || a == "--frozen") || std::env::var_os("CARGO_NET_OFFLINE").is_some() {
+    cargo_offline_reason(layout, args, |v| std::env::var_os(v))
+        .map(|_| ("CARGO_NET_OFFLINE".to_string(), OsString::from("true")))
+}
+
+/// Whether Cargo should run offline, honouring explicit choices: `--offline`/`--frozen` in
+/// `args`, a set `CARGO_NET_OFFLINE`, and [`OFFLINE_OVERRIDE_ENV`]. No probe runs when an
+/// HTTP proxy is configured (Cargo may reach crates.io through it).
+///
+/// `get` looks variables up in the environment Cargo will run with, which is not always this
+/// process's (the MCP server takes extra variables per call).
+pub fn cargo_offline_reason(
+    layout: &InstallLayout,
+    args: &[OsString],
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Option<OfflineReason> {
+    if args.iter().any(|a| a == "--offline" || a == "--frozen") || get("CARGO_NET_OFFLINE").is_some() {
         return None;
     }
     // Invocations that never touch the network: no probe, no message.
@@ -122,13 +153,13 @@ pub fn cargo_offline_env(layout: &InstallLayout, args: &[OsString]) -> Option<(S
     ) {
         return None;
     }
-    let offline = match std::env::var(OFFLINE_OVERRIDE_ENV).ok().as_deref().map(str::trim) {
-        Some("1" | "true" | "yes") => true,
-        Some("0" | "false" | "no") => false,
-        _ if proxy_configured(|v| std::env::var_os(v)) => false,
-        _ => !crates_io_reachable(layout),
-    };
-    offline.then(|| ("CARGO_NET_OFFLINE".to_string(), OsString::from("true")))
+    let forced = get(OFFLINE_OVERRIDE_ENV);
+    match forced.as_deref().and_then(|v| v.to_str()).map(str::trim) {
+        Some("1" | "true" | "yes") => Some(OfflineReason::Forced),
+        Some("0" | "false" | "no") => None,
+        _ if proxy_configured(&get) => None,
+        _ => (!crates_io_reachable(layout)).then_some(OfflineReason::Unreachable),
+    }
 }
 
 /// Cargo output that means "could not reach the registry" (retry offline).
@@ -178,6 +209,34 @@ mod tests {
         let args = [OsString::from("build"), OsString::from("--offline")];
         assert_eq!(cargo_offline_env(&layout, &args), None);
         assert!(!status_file(&layout).exists(), "no probe when the caller chose");
+    }
+
+    #[test]
+    fn offline_reason_reads_the_given_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = InstallLayout::new(tmp.path());
+        let f = status_file(&layout);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let build = [OsString::from("build")];
+        let reason = |vars: &[(&str, &str)]| {
+            cargo_offline_reason(&layout, &build, |name| {
+                vars.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(*v))
+            })
+        };
+        // Reachable: only the override turns Cargo offline.
+        std::fs::write(&f, format!("online {}", now_secs())).unwrap();
+        assert_eq!(reason(&[]), None);
+        assert_eq!(reason(&[("ANVIL_OFFLINE", "1")]), Some(OfflineReason::Forced));
+        assert_eq!(
+            reason(&[("ANVIL_OFFLINE", "1"), ("CARGO_NET_OFFLINE", "false")]),
+            None,
+            "an explicit CARGO_NET_OFFLINE wins"
+        );
+        // Unreachable: the override and a proxy turn the detection off.
+        std::fs::write(&f, format!("offline {}", now_secs())).unwrap();
+        assert_eq!(reason(&[]), Some(OfflineReason::Unreachable));
+        assert_eq!(reason(&[("ANVIL_OFFLINE", "0")]), None);
+        assert_eq!(reason(&[("HTTPS_PROXY", "http://p:1")]), None);
     }
 
     #[test]

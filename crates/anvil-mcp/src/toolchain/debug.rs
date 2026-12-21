@@ -9,7 +9,7 @@ use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
 use serde::Serialize;
 
-use crate::diag::{parse_lldb, LldbOutcome};
+use crate::diag::{describe_stop_reason, parse_lldb, LldbOutcome};
 
 use super::program::resolve_program;
 use super::report::{clean_text, is_false, truncate_tail, VERBOSE_OUTPUT_CHARS};
@@ -289,7 +289,10 @@ fn debug_summary(o: &LldbOutcome, timed_out: bool, cancelled: bool, timeout: Dur
         .unwrap_or_default();
     match (&o.stop_reason, o.exit_status) {
         (Some(r), _) if r.starts_with("breakpoint") => format!("stopped at {r}{at}{bp_warn}"),
-        (Some(r), _) => format!("crashed: {r}{at}{bp_warn}"),
+        (Some(r), _) => {
+            let what = describe_stop_reason(r).map(|d| format!("{d}: ")).unwrap_or_default();
+            format!("crashed: {what}{r}{at}{bp_warn}")
+        }
         (None, Some(code)) => format!("program exited with status {code} (no crash){bp_warn}"),
         (None, None) => format!("program finished; see transcript{bp_warn}"),
     }
@@ -322,7 +325,10 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
         .run(&mut cmd, req.timeout, "lldb", None)
         .map_err(|e| format!("failed to run lldb: {e}"))?;
     let raw_transcript = clean_text(&format!("{}\n{}", out.stdout, out.stderr));
-    let outcome = parse_lldb(&raw_transcript);
+    let mut outcome = parse_lldb(&raw_transcript);
+    if !ctx.verbose {
+        outcome.shorten_backtrace();
+    }
     let summary = debug_summary(&outcome, out.timed_out(), out.cancelled, req.timeout);
     let omit_transcript = !ctx.verbose
         && outcome.launched
