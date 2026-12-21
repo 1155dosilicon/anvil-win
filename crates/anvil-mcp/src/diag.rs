@@ -604,8 +604,76 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                 d.push_note(hint);
             }
         }
+        if d.level == "error" {
+            let header = d
+                .message
+                .strip_prefix('\'')
+                .and_then(|m| m.strip_suffix("' file not found"));
+            if let Some(hint) = header.and_then(missing_header_hint) {
+                d.push_note(hint);
+            }
+        }
     }
     out
+}
+
+/// Explain a `'<header>' file not found` for Windows headers that exist in the Windows SDK/WDK
+/// or Visual Studio but not (or not at that path) in llvm-mingw's mingw-w64 headers, so the
+/// agent fixes the code instead of blaming the toolchain or hunting for an install.
+pub fn missing_header_hint(header: &str) -> Option<String> {
+    let h = header.trim().replace('\\', "/").to_ascii_lowercase();
+    // WDK headers that mingw-w64 ships under `include/ddk/`.
+    const DDK: &[&str] = &[
+        "ntddk.h",
+        "wdm.h",
+        "ntifs.h",
+        "ntstrsafe.h",
+        "ntintsafe.h",
+        "ntimage.h",
+        "wdmsec.h",
+        "wmilib.h",
+        "ndis.h",
+        "storport.h",
+        "srb.h",
+        "scsi.h",
+        "hidclass.h",
+        "mountdev.h",
+        "mountmgr.h",
+        "portcls.h",
+        "usbdlib.h",
+        "csq.h",
+        "classpnp.h",
+        "miniport.h",
+        "video.h",
+    ];
+    // D3D kernel-thunk (D3DKMT*) headers: only in the Windows SDK/WDK.
+    const D3DKMT: &[&str] = &["d3dkmthk.h", "d3dkmdt.h", "d3dukmdt.h"];
+    if DDK.contains(&h.as_str()) {
+        return Some(format!(
+            "hint: mingw-w64 ships this WDK header as <ddk/{h}> (or add `-isystem <ANVIL_HOME>/toolchains/llvm/include/ddk`); kernel-mode builds: see guide_read c-modern"
+        ));
+    }
+    if D3DKMT.contains(&h.as_str()) {
+        return Some(
+            "hint: Windows SDK/WDK-only header, absent from mingw-w64 (not an Anvil install problem); gdi32 (`-lgdi32`) still exports the D3DKMT* functions, so under `#ifndef _MSC_VER` declare only the structs you use with the exact x64 SDK layout (some are `#pragma pack(1)`; `_Static_assert` their sizes, e.g. D3DKMT_QUERYSTATISTICS = 0x328, D3DKMT_NODEMETADATA = 78) and link gdi32 before dxgi".into(),
+        );
+    }
+    if h.starts_with("atl") || h.starts_with("afx") || h == "comdef.h" || h == "comip.h" || h == "comutil.h" {
+        return Some(
+            "hint: MSVC-only header (ATL/MFC/compiler COM support), absent from mingw-w64: use plain COM (`COBJMACROS`/`IUnknown`) or `<wrl/client.h>` (Microsoft::WRL::ComPtr)".into(),
+        );
+    }
+    if h == "wdf.h" || h.starts_with("wdf/") {
+        return Some(
+            "hint: KMDF/UMDF (<wdf.h>) is not in mingw-w64; Anvil builds WDM drivers only (<ddk/wdm.h>)".into(),
+        );
+    }
+    if h.starts_with("winrt/") || h == "dxcore.h" || h == "dxcore_interface.h" {
+        return Some(
+            "hint: Windows SDK-only header (C++/WinRT or DXCore), absent from mingw-w64: vendor the header into the project or use the Win32/DXGI equivalent".into(),
+        );
+    }
+    None
 }
 
 /// Collapse repetitive `-Wclang-format-violations` diagnostics into one summary entry per file
@@ -1550,6 +1618,34 @@ mod tests {
         let locked = "ld.lld: error: failed to open app.exe: permission denied\n";
         let d = parse_clang_diagnostics(locked);
         assert!(d[0].notes.iter().any(|n| n.contains("output file is locked")), "{d:?}");
+    }
+
+    #[test]
+    fn attaches_hints_for_windows_sdk_headers_missing_from_mingw() {
+        let d3d = "src\\gpu.c:16:10: fatal error: 'd3dkmthk.h' file not found\n   16 | #include <d3dkmthk.h>\n";
+        let d = parse_clang_diagnostics(d3d);
+        assert_eq!(d[0].level, "error");
+        assert!(
+            d[0].notes
+                .iter()
+                .any(|n| n.contains("Windows SDK/WDK-only") && n.contains("gdi32")),
+            "{d:?}"
+        );
+
+        let ddk = "drv.c:1:10: fatal error: 'ntddk.h' file not found\n";
+        let d = parse_clang_diagnostics(ddk);
+        assert!(d[0].notes.iter().any(|n| n.contains("<ddk/ntddk.h>")), "{d:?}");
+
+        let atl = "a.cpp:2:10: fatal error: 'atlbase.h' file not found\n";
+        let d = parse_clang_diagnostics(atl);
+        assert!(d[0].notes.iter().any(|n| n.contains("MSVC-only")), "{d:?}");
+
+        // Project headers get no hint.
+        let own = "main.c:3:10: fatal error: 'config.h' file not found\n";
+        let d = parse_clang_diagnostics(own);
+        assert!(d[0].notes.iter().all(|n| !n.starts_with("hint:")), "{d:?}");
+        assert!(missing_header_hint("D3DKMTHK.H").is_some());
+        assert!(missing_header_hint("windows.h").is_none());
     }
 
     #[test]
