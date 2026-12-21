@@ -1,6 +1,7 @@
 # Changelog
 
-## Unreleased
+## 0.7.4
+Offline mode per call, failure reports that keep the actual error, and Makefiles that need Unix tools.
 - **MCP (`anvil-mcp`):**
   - `cc_build`/`cc_lint` attach a `hint:` note to `'<header>' file not found` for Windows headers that mingw-w64 lacks or keeps elsewhere: D3DKMT kernel-thunk headers (`d3dkmthk.h`, SDK/WDK-only; declare the structs locally, gdi32 exports the functions), WDK headers shipped under `<ddk/...>`, ATL/MFC/`comdef.h`, KMDF `<wdf.h>`, C++/WinRT and DXCore. The agent fixes the code instead of blaming the toolchain.
   - `rust_cargo` honours `ANVIL_OFFLINE` and proxy variables passed in `env`. They were read from the server's own environment only, so `env: {"ANVIL_OFFLINE": "1"}` still downloaded crates. Forced offline runs now say so instead of "crates.io is unreachable" (also in the `cargo` shim).
