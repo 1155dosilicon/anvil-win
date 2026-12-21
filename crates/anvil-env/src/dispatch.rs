@@ -116,9 +116,12 @@ pub fn prepare_command(
         cmd.args(rustc_gnu_self_contained_args(layout, args));
     }
     if tool.name == "cargo" {
-        if let Some((k, v)) = crate::net::cargo_offline_env(layout, args) {
-            eprintln!("anvil: crates.io is unreachable, running cargo offline (Anvil offline crates cache)");
-            cmd.env(k, v);
+        if let Some(reason) = crate::net::cargo_offline_reason(layout, args, |v| std::env::var_os(v)) {
+            eprintln!(
+                "anvil: {}, running cargo offline (Anvil offline crates cache)",
+                reason.describe()
+            );
+            cmd.env("CARGO_NET_OFFLINE", "true");
         }
     }
     let mut env = ToolEnv::for_layout(layout);

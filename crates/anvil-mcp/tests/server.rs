@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1902,5 +1902,133 @@ fn real_clangd_diagnostics_complete_omits_indexing_and_symbol_skips_strings() {
             .as_str()
             .is_some_and(|c| c.contains("mathx_add")),
         "hover on resolved call site should describe mathx_add: {hover}"
+    );
+}
+
+/// Session over the real toolchains, or `None` (reported by `skip_real`) without `tool`.
+fn real_registry(test: &str, tool: &str, ws: &Path, sandbox: PathBuf) -> Option<ToolRegistry> {
+    let layout = real_layout();
+    if !layout.toolchain_dir("llvm").join(tool).is_file() {
+        skip_real(test, &format!("{tool} not installed"));
+        return None;
+    }
+    Some(ToolRegistry::new(layout, ws.to_path_buf(), EnvMode::Sandbox(sandbox)))
+}
+
+fn call_tool(registry: &ToolRegistry, name: &str, arguments: Value) -> (Value, bool) {
+    let res = run_session(
+        registry,
+        &[json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })],
+    );
+    parse_tool_payload(&res[0])
+}
+
+#[test]
+fn real_make_falls_back_to_busybox_only_for_missing_unix_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("mk");
+    std::fs::create_dir_all(&ws).unwrap();
+    let Some(registry) = real_registry(
+        "real_make_falls_back_to_busybox_only_for_missing_unix_tools",
+        "busybox/bin/touch.exe",
+        &ws,
+        tmp.path().join("sandbox"),
+    ) else {
+        return;
+    };
+    // No Git/MSYS tools on PATH, whatever the machine running the tests has.
+    let system32 = format!(r"{}\System32", std::env::var("SystemRoot").unwrap());
+    let args = json!({ "env": { "Path": system32 } });
+
+    std::fs::write(ws.join("Makefile"), "all:\n\ttouch done.txt\n").unwrap();
+    let (payload, err) = call_tool(&registry, "cc_build", args.clone());
+    assert!(!err, "{payload}");
+    assert!(ws.join("done.txt").is_file());
+    let warnings = payload["warnings"].to_string();
+    assert!(
+        warnings.contains("busybox") && warnings.contains("`touch`"),
+        "{payload}"
+    );
+
+    // Recipes written for `cmd` keep running under `cmd`.
+    std::fs::write(ws.join("Makefile"), "all:\n\tif exist done.txt del done.txt\n").unwrap();
+    let (payload, err) = call_tool(&registry, "cc_build", args);
+    assert!(!err, "{payload}");
+    assert!(!ws.join("done.txt").exists(), "{payload}");
+    assert!(!payload["warnings"].to_string().contains("busybox"), "{payload}");
+}
+
+#[test]
+fn real_rust_cargo_honours_anvil_offline_from_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("off");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"off\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nanvil-no-such-crate = \"1\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src").join("lib.rs"), "").unwrap();
+    let Some(registry) = real_registry(
+        "real_rust_cargo_honours_anvil_offline_from_env",
+        "../rust/bin/cargo.exe",
+        &ws,
+        tmp.path().join("sandbox"),
+    ) else {
+        return;
+    };
+    if std::env::var_os("CARGO_NET_OFFLINE").is_some() {
+        return; // An explicit choice wins over ANVIL_OFFLINE.
+    }
+    let (payload, _) = call_tool(
+        &registry,
+        "rust_cargo",
+        json!({ "action": "check", "env": { "ANVIL_OFFLINE": "1" }, "verbose": true }),
+    );
+    assert_eq!(payload["ok"], false, "{payload}");
+    assert!(
+        payload["warnings"].to_string().contains("ANVIL_OFFLINE is set"),
+        "{payload}"
+    );
+    assert!(
+        payload["stderr"].as_str().unwrap_or("").contains("offline"),
+        "{payload}"
+    );
+}
+
+#[test]
+fn real_debug_run_shortens_and_explains_stack_overflows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("so");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("so.c"),
+        "int depth(int n) { volatile char b[4096]; b[0] = (char)n; return depth(n + 1) + b[0]; }\nint main(void) { return depth(0); }\n",
+    )
+    .unwrap();
+    let Some(registry) = real_registry(
+        "real_debug_run_shortens_and_explains_stack_overflows",
+        "bin/lldb.exe",
+        &ws,
+        tmp.path().join("sandbox"),
+    ) else {
+        return;
+    };
+    let (payload, err) = call_tool(&registry, "cc_build", json!({ "file": "so.c" }));
+    assert!(!err, "{payload}");
+    let (payload, _) = call_tool(&registry, "debug_run", json!({ "program": "so.exe" }));
+    let summary = payload["summary"].as_str().unwrap();
+    assert!(summary.contains("stack overflow"), "{summary}");
+    let frames = payload["backtrace"].as_array().unwrap();
+    assert!(frames.len() <= 40, "{} frames", frames.len());
+    assert!(payload["frames_omitted"].as_u64().unwrap() > 100, "{payload}");
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["function"].as_str().unwrap().starts_with("main")),
+        "main stays visible: {payload}"
     );
 }

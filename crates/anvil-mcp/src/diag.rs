@@ -10,6 +10,11 @@ use serde_json::Value;
 pub const MAX_DIAGNOSTICS: usize = 60;
 const MAX_NOTES: usize = 8;
 const MAX_FAILURE_MESSAGE: usize = 1_500;
+/// Longest line kept when a failure message is over [`MAX_FAILURE_MESSAGE`].
+const MAX_FAILURE_LINE: usize = 300;
+/// Longer backtraces are reduced to their first and last [`BACKTRACE_EDGE`] frames.
+const MAX_BACKTRACE: usize = 40;
+const BACKTRACE_EDGE: usize = 12;
 
 /// Push a diagnostic while deduplicating and ensuring errors are never dropped
 /// just because `MAX_DIAGNOSTICS` was already filled by warnings.
@@ -568,7 +573,15 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                             ),
                             _ => String::new(),
                         };
-                        out[idx].push_note(format!("note: {}{loc}", d.message));
+                        let note = format!("note: {}{loc}", d.message);
+                        if is_analyzer(&out[idx]) {
+                            // The whole path first; `trim_analyzer_notes` picks what stays.
+                            if !out[idx].notes.contains(&note) {
+                                out[idx].notes.push(note);
+                            }
+                        } else {
+                            out[idx].push_note(note);
+                        }
                     }
                 }
                 continue;
@@ -594,6 +607,9 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
         out.retain(|d| !(d.code.as_deref() == Some("driver") && d.message.starts_with("linker command failed")));
     }
     for d in &mut out {
+        if is_analyzer(d) {
+            trim_analyzer_notes(&mut d.notes);
+        }
         if d.code.as_deref() == Some("linker") {
             let mut combined = d.message.clone();
             for n in &d.notes {
@@ -615,6 +631,31 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
         }
     }
     out
+}
+
+fn is_analyzer(d: &CompilerDiagnostic) -> bool {
+    d.code.as_deref().is_some_and(|c| c.starts_with("clang-analyzer"))
+}
+
+/// Reduce a static-analyzer path to `MAX_NOTES`. The path runs from the function entry to the
+/// bug, so the notes that explain it (`Memory is released`) come last, after the branches taken.
+fn trim_analyzer_notes(notes: &mut Vec<String>) {
+    const BRANCH_NOTES: &[&str] = &[
+        "note: Taking ",
+        "note: '?' condition is ",
+        "note: Loop condition is ",
+        "note: Entering loop body",
+        "note: Looping back",
+        "note: Left side of ",
+        "note: Right side of ",
+    ];
+    const KEPT_FIRST: usize = 2;
+    if notes.len() > MAX_NOTES {
+        notes.retain(|n| !BRANCH_NOTES.iter().any(|p| n.starts_with(p)));
+    }
+    if notes.len() > MAX_NOTES {
+        notes.drain(KEPT_FIRST..notes.len() - (MAX_NOTES - KEPT_FIRST));
+    }
 }
 
 /// Explain a `'<header>' file not found` for Windows headers that exist in the Windows SDK/WDK
@@ -862,7 +903,70 @@ pub struct TestSummary {
 }
 
 fn clip(text: &str, max: usize) -> String {
+    clip_end(text.trim(), max)
+}
+
+/// Shorten test output to about [`MAX_FAILURE_MESSAGE`], keeping the start and, mostly, the end:
+/// a test that logs a lot prints its failure last.
+fn clip_failure(text: &str) -> String {
     let t = text.trim();
+    if t.len() <= MAX_FAILURE_MESSAGE {
+        return t.to_string();
+    }
+    let lines: Vec<String> = without_passed_gtests(t)
+        .into_iter()
+        .map(|l| clip_end(l, MAX_FAILURE_LINE))
+        .collect();
+    let size = |l: &String| l.len() + 1;
+    if lines.iter().map(size).sum::<usize>() <= MAX_FAILURE_MESSAGE {
+        return lines.join("\n");
+    }
+    // How many lines of `it` fit in `budget`.
+    fn fitting<'a>(it: impl Iterator<Item = &'a String>, mut budget: usize) -> usize {
+        it.take_while(|l| match budget.checked_sub(l.len() + 1) {
+            Some(left) => {
+                budget = left;
+                true
+            }
+            None => false,
+        })
+        .count()
+    }
+    let head = fitting(lines.iter(), MAX_FAILURE_MESSAGE / 4);
+    let used: usize = lines[..head].iter().map(size).sum();
+    let tail = fitting(lines[head..].iter().rev(), MAX_FAILURE_MESSAGE - used);
+    let omitted = lines.len() - head - tail;
+    let mut kept = lines[..head].to_vec();
+    kept.push(format!("… ({omitted} lines omitted) …"));
+    kept.extend_from_slice(&lines[lines.len() - tail..]);
+    kept.join("\n")
+}
+
+/// Lines of `text` without the GoogleTest cases that passed and its banners. A `[ RUN ]`
+/// with no `[ OK ]` stays: it names the test that crashed.
+fn without_passed_gtests(text: &str) -> Vec<&str> {
+    const RUN: &str = "[ RUN      ] ";
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("[----------]") || t.starts_with("[==========]") {
+            continue;
+        }
+        if let Some(passed) = t.strip_prefix("[       OK ] ") {
+            let start = kept
+                .iter()
+                .rposition(|l| l.trim().strip_prefix(RUN).is_some_and(|name| passed.starts_with(name)));
+            if let Some(start) = start {
+                kept.truncate(start);
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    kept
+}
+
+fn clip_end(t: &str, max: usize) -> String {
     if t.len() <= max {
         return t.to_string();
     }
@@ -966,7 +1070,7 @@ pub fn parse_libtest(stdout: &str) -> Option<TestSummary> {
         let panic_idx = body.iter().position(|l| l.contains("panicked at "));
         let mut msg_lines: Vec<&str> = Vec::new();
         if let Some(pi) = panic_idx {
-            let printed = clip(&body[..pi].join("\n"), MAX_FAILURE_MESSAGE);
+            let printed = clip_failure(&body[..pi].join("\n"));
             if !printed.is_empty() {
                 failure.output = Some(printed);
             }
@@ -996,7 +1100,7 @@ pub fn parse_libtest(stdout: &str) -> Option<TestSummary> {
         } else {
             msg_lines.extend(body.iter().copied());
         }
-        failure.message = clip(&msg_lines.join("\n"), MAX_FAILURE_MESSAGE);
+        failure.message = clip_failure(&msg_lines.join("\n"));
         if failure.message.is_empty() {
             failure.message = "test failed (no output captured)".into();
         }
@@ -1024,8 +1128,8 @@ pub fn parse_ctest(stdout: &str) -> Option<TestSummary> {
         let status = rest[name_end..].trim_start_matches([' ', '.']).trim();
         // Strip the trailing "0.01 sec".
         let status = status
-            .rsplit_once("   ")
-            .map(|(s, t)| if t.trim().ends_with("sec") { s } else { status })
+            .strip_suffix(" sec")
+            .map(|s| s.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
             .unwrap_or(status)
             .trim()
             .to_string();
@@ -1074,7 +1178,7 @@ pub fn parse_ctest(stdout: &str) -> Option<TestSummary> {
         };
         summary.failures.push(TestFailure {
             name,
-            message: clip(&message, MAX_FAILURE_MESSAGE),
+            message: clip_failure(&message),
             file: None,
             line: None,
             col: None,
@@ -1263,10 +1367,35 @@ pub struct LldbOutcome {
     pub exit_status: Option<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub backtrace: Vec<Frame>,
+    /// Middle frames dropped by [`LldbOutcome::shorten_backtrace`] (`index` shows the gap).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames_omitted: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unresolved_breakpoints: Vec<String>,
+}
+
+impl LldbOutcome {
+    /// Keep both ends of a very deep backtrace: where it stopped and how it got there. Infinite
+    /// recursion otherwise returns hundreds of identical frames.
+    pub fn shorten_backtrace(&mut self) {
+        if self.backtrace.len() > MAX_BACKTRACE {
+            let omitted = self.backtrace.len() - 2 * BACKTRACE_EDGE;
+            self.backtrace.drain(BACKTRACE_EDGE..BACKTRACE_EDGE + omitted);
+            self.frames_omitted = Some(omitted);
+        }
+    }
+}
+
+/// What an LLDB stop reason that only gives the number (`Exception 0xc00000fd encountered at
+/// address 0x...`) means. `None` when LLDB already explains it (`...: Access violation ...`).
+pub fn describe_stop_reason(reason: &str) -> Option<String> {
+    let (code, rest) = reason.strip_prefix("Exception 0x")?.split_once(' ')?;
+    if rest.contains(": ") {
+        return None;
+    }
+    describe_crash(u32::from_str_radix(code, 16).ok()? as i32)
 }
 
 /// `frame #0: 0x00007ff7 crash.exe`deref(p=0x0) at crash.cpp:2:28`
@@ -1749,12 +1878,115 @@ mod tests {
         assert!(s.failures[0].message.starts_with("Failed"), "{}", s.failures[0].message);
         assert!(s.failures[0].message.contains("expected 3 got 4"));
         assert_eq!(s.failures[1].name, "crash");
-        assert!(
-            s.failures[1].message.starts_with("Exception: SegFault"),
-            "{:?}",
-            s.failures[1]
-        );
+        assert_eq!(s.failures[1].message, "Exception: SegFault");
         assert!(parse_ctest("No tests were found!!!\n").is_none());
+    }
+
+    #[test]
+    fn long_ctest_output_keeps_the_failure_at_the_end() {
+        let mut out = String::from("1/1 Test #1: noisy ....***Failed    0.02 sec\nfirst line\n");
+        for i in 0..500 {
+            out.push_str(&format!("log line {i}\n"));
+        }
+        out.push_str("t.cpp:6: expected 4, got 5\n\n0% tests passed, 1 tests failed out of 1\n");
+        let msg = parse_ctest(&out).unwrap().failures.remove(0).message;
+        assert!(msg.starts_with("Failed\nfirst line\nlog line 0\n"), "{msg}");
+        assert!(msg.ends_with("log line 499\nt.cpp:6: expected 4, got 5"), "{msg}");
+        assert!(msg.contains(" lines omitted) …"), "{msg}");
+        assert!(msg.len() <= MAX_FAILURE_MESSAGE + 60, "{}", msg.len());
+    }
+
+    #[test]
+    fn long_gtest_output_drops_passed_cases_and_clips_long_lines() {
+        let mut out = String::from("1/1 Test #1: fmt ....***Failed    0.02 sec\n");
+        let passed = |out: &mut String, from: usize| {
+            for i in from..from + 100 {
+                out.push_str(&format!("[ RUN      ] s.t{i}\nnoise\n[       OK ] s.t{i} (0 ms)\n"));
+            }
+        };
+        passed(&mut out, 0);
+        out.push_str(&format!(
+            "[ RUN      ] s.bad\na.cc:9: Failure\n  Which is: \"{}\"\n",
+            "é".repeat(2000)
+        ));
+        out.push_str("[  FAILED  ] s.bad (1 ms)\n");
+        passed(&mut out, 100);
+        out.push_str("[ RUN      ] s.crashes\n");
+        let msg = parse_ctest(&out).unwrap().failures.remove(0).message;
+        assert!(
+            msg.starts_with("Failed\n[ RUN      ] s.bad\na.cc:9: Failure\n  Which is: \"éé"),
+            "{msg}"
+        );
+        assert!(
+            msg.ends_with("…\n[  FAILED  ] s.bad (1 ms)\n[ RUN      ] s.crashes"),
+            "{msg}"
+        );
+        assert!(!msg.contains("OK ]") && !msg.contains("noise"), "{msg}");
+    }
+
+    #[test]
+    fn analyzer_paths_keep_the_notes_next_to_the_bug() {
+        let mut s = String::from(
+            "C:\\a.cpp:22:68: warning: Use of memory after it is released [clang-analyzer-cplusplus.NewDelete]\n",
+        );
+        s.push_str("C:\\a.cpp:13:22: note: Assuming 'argc' is <= 1\n");
+        for l in 1..10 {
+            s.push_str(&format!("C:\\a.cpp:{l}:3: note: Taking false branch\n"));
+        }
+        s.push_str("C:\\a.cpp:22:33: note: Memory is allocated\nC:\\a.cpp:22:45: note: Memory is released\n");
+        assert_eq!(
+            parse_clang_diagnostics(&s)[0].notes,
+            [
+                "note: Assuming 'argc' is <= 1 (13:22)",
+                "note: Memory is allocated (22:33)",
+                "note: Memory is released (22:45)"
+            ]
+        );
+        // Still too many: the first two and the ones closest to the bug stay.
+        let mut notes: Vec<String> = (0..20).map(|i| format!("note: step {i}")).collect();
+        trim_analyzer_notes(&mut notes);
+        assert_eq!(notes.len(), MAX_NOTES);
+        assert_eq!(
+            (notes[1].as_str(), notes[2].as_str()),
+            ("note: step 1", "note: step 14")
+        );
+        assert_eq!(notes[MAX_NOTES - 1], "note: step 19");
+    }
+
+    #[test]
+    fn deep_backtraces_keep_both_ends() {
+        let mut t = String::from("Process 1 launched: 'x'\n(lldb) thread backtrace\n");
+        for i in 0..250 {
+            t.push_str(&format!(
+                "    frame #{i}: 0x00007ff7eabe1403 a.exe`depth(n={i}) at a.cpp:5:73\n"
+            ));
+        }
+        t.push_str("    frame #250: 0x00007ff7eabe1403 a.exe`main at a.cpp:19:3\n");
+        let mut o = parse_lldb(&t);
+        assert_eq!(o.backtrace.len(), 251, "parsing keeps every frame");
+        o.shorten_backtrace();
+        assert_eq!(o.backtrace.len(), 2 * BACKTRACE_EDGE);
+        assert_eq!(o.frames_omitted, Some(251 - 2 * BACKTRACE_EDGE));
+        assert_eq!(o.backtrace[BACKTRACE_EDGE - 1].index, 11);
+        assert_eq!(o.backtrace[BACKTRACE_EDGE].index, 239);
+        assert_eq!(o.backtrace.last().unwrap().function, "main");
+
+        let mut short = parse_lldb("    frame #0: 0x00007ff7eabe1403 a.exe`main at a.cpp:19:3\n");
+        short.shorten_backtrace();
+        assert_eq!((short.backtrace.len(), short.frames_omitted), (1, None));
+    }
+
+    #[test]
+    fn stop_reasons_with_only_a_code_are_explained() {
+        let so = describe_stop_reason("Exception 0xc00000fd encountered at address 0x7ff776d026ca").unwrap();
+        assert!(so.contains("stack overflow") && so.contains("0xC00000FD"), "{so}");
+        assert_eq!(
+            describe_stop_reason(
+                "Exception 0xc0000005 encountered at address 0x1: Access violation reading location 0x0"
+            ),
+            None
+        );
+        assert_eq!(describe_stop_reason("breakpoint 1.1"), None);
     }
 
     #[test]
