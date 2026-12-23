@@ -98,6 +98,8 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
 
@@ -130,6 +132,12 @@ jobs:
           "$hash  anvil-windows-x86_64.exe" | Set-Content -NoNewline SHA256SUMS
           "`n" | Add-Content -NoNewline SHA256SUMS
           Get-Content SHA256SUMS
+
+      # Lets users check where the exe was built: gh attestation verify <exe> --repo <this repo>
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/anvil-windows-x86_64.exe
 
       - name: Create release
         env:
