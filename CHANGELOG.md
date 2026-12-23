@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.6
+Compiler quick fixes on the first `lsp_code_actions` call, and readable program output in `debug_run`.
+- **MCP & LSP (`anvil-mcp`, `anvil-lsp`):**
+  - `lsp_code_actions` waits (bounded) for current diagnostics, like `lsp_diagnostics`. On a cold rust-analyzer it answered before `cargo check` finished and left out the compiler's fixes (``remove this `mut` ``). If the check outlasts the wait, the response has `complete: false` and says to call again.
+  - `debug_run` transcripts keep non-ASCII program output. LLDB's pseudoconsole decodes it with the OEM code page, so `é` came back as `├®`; its cursor escapes and padding are removed too.
+
 ## 0.7.5
 `cargo clean` that works after `lsp_*` calls, and less noise in ASan, clippy and crate-cache responses.
 - **MCP (`anvil-mcp`):**
