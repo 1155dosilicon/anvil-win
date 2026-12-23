@@ -20,6 +20,8 @@ const BACKTRACE_EDGE: usize = 12;
 const MAX_VARIABLE_LINES: usize = 60;
 /// Printed by the LLDB script that selects the first frame with source on disk.
 pub const LLDB_FRAME_MARKER: &str = "anvil-frame ";
+/// Printed by the same script before the indexes of the frames that belong to the runtime.
+pub const LLDB_RUNTIME_MARKER: &str = "anvil-runtime ";
 
 /// Push a diagnostic while deduplicating and ensuring errors are never dropped
 /// just because `MAX_DIAGNOSTICS` was already filled by warnings.
@@ -1614,7 +1616,7 @@ pub struct LldbOutcome {
     pub exit_status: Option<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub backtrace: Vec<Frame>,
-    /// Middle frames dropped by [`LldbOutcome::shorten_backtrace`] (`index` shows the gap).
+    /// Frames left out: runtime internals and the middle of very deep backtraces (`index` shows the gap).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frames_omitted: Option<usize>,
     /// Frame `variables` belong to, when it is not frame 0: the first one with source on disk
@@ -1626,6 +1628,9 @@ pub struct LldbOutcome {
     /// Lines left out of `variables`; every local keeps at least its first line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variables_omitted: Option<usize>,
+    /// Frames that belong to Rust's `std`, libc++ or the CRT startup.
+    #[serde(skip)]
+    pub runtime_frames: Vec<u32>,
     /// Index in `variables` where each local starts.
     #[serde(skip)]
     pub variable_starts: Vec<usize>,
@@ -1643,6 +1648,41 @@ impl LldbOutcome {
         if self.backtrace.len() > MAX_BACKTRACE {
             let omitted = self.backtrace.len() - 2 * BACKTRACE_EDGE;
             self.backtrace.drain(BACKTRACE_EDGE..BACKTRACE_EDGE + omitted);
+            *self.frames_omitted.get_or_insert(0) += omitted;
+        }
+    }
+
+    /// Leave out the runtime's own frames (a Rust panic has over 20 around the one that matters) and
+    /// the thread entry point below them, unless nothing of the program would be left.
+    pub fn drop_runtime_frames(&mut self, keep_top: bool) {
+        let is_runtime = |f: &Frame| self.runtime_frames.contains(&f.index);
+        let frames = &self.backtrace;
+        let keep: Vec<bool> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let thread_entry =
+                    f.function.starts_with("BaseThreadInitThunk") || f.function.starts_with("RtlUserThreadStart");
+                // The C `main` that rustc generates sits between `lang_start` and the CRT startup.
+                let c_main = f.file.is_none()
+                    && f.function.starts_with("main")
+                    && i > 0
+                    && is_runtime(&frames[i - 1])
+                    && frames.get(i + 1).is_some_and(is_runtime);
+                (keep_top && i == 0) || !(is_runtime(f) || thread_entry || c_main)
+            })
+            .collect();
+        let has_program_frame = frames
+            .iter()
+            .zip(&keep)
+            .any(|(f, k)| *k && f.file.is_some() && !is_runtime(f));
+        if !has_program_frame {
+            return;
+        }
+        let omitted = keep.iter().filter(|k| !**k).count();
+        if omitted > 0 {
+            let mut keep = keep.into_iter();
+            self.backtrace.retain(|_| keep.next().unwrap_or(true));
             self.frames_omitted = Some(omitted);
         }
     }
@@ -1791,6 +1831,9 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
             in_condition_error = false;
         }
         if in_script && !t.starts_with("(lldb) ") {
+            if let Some(list) = t.strip_prefix(LLDB_RUNTIME_MARKER.trim_end()) {
+                out.runtime_frames = list.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            }
             if let Some(n) = t.strip_prefix(LLDB_FRAME_MARKER).and_then(|n| n.parse().ok()) {
                 out.variables_frame = Some(n).filter(|n| *n > 0);
             }
@@ -2344,6 +2387,35 @@ mod tests {
             ("note: step 1", "note: step 14")
         );
         assert_eq!(notes[MAX_NOTES - 1], "note: step 19");
+    }
+
+    #[test]
+    fn runtime_frames_are_left_out_of_a_panic_backtrace() {
+        let t = concat!(
+            "    frame #0: 0x01 a.exe`__rustc::rust_panic at panicking.rs:883:16\n",
+            "    frame #1: 0x01 a.exe`<rv::Foo as core::fmt::Display>::fmt(self=0x1) at main.rs:4:5\n",
+            "    frame #2: 0x01 a.exe`core::fmt::write at mod.rs:9:5\n",
+            "    frame #3: 0x01 a.exe`rv::main at main.rs:10:25\n",
+            "    frame #4: 0x01 a.exe`std::rt::lang_start::<()> at rt.rs:205:5\n",
+            "    frame #5: 0x01 a.exe`main + 47\n",
+            "    frame #6: 0x01 a.exe`__tmainCRTStartup at crtexe.c:271:11\n",
+            "    frame #7: 0x01 kernel32.dll`BaseThreadInitThunk + 23\n",
+            "(lldb) script x\nanvil-runtime 0,2,4,6\nanvil-frame 1\n",
+        );
+        let indexes = |o: &LldbOutcome| o.backtrace.iter().map(|f| f.index).collect::<Vec<_>>();
+        let mut o = parse_lldb(t);
+        assert_eq!(o.variables_frame, Some(1));
+        o.drop_runtime_frames(false);
+        assert_eq!((indexes(&o), o.frames_omitted), (vec![1, 3], Some(6)));
+
+        let mut crash = parse_lldb(t);
+        crash.drop_runtime_frames(true);
+        assert_eq!(indexes(&crash), [0, 1, 3]);
+
+        let mut only_runtime = parse_lldb(t);
+        only_runtime.backtrace.truncate(1);
+        only_runtime.drop_runtime_frames(true);
+        assert_eq!((indexes(&only_runtime), only_runtime.frames_omitted), (vec![0], None));
     }
 
     #[test]

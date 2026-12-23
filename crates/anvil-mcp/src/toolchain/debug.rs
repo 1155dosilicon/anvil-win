@@ -10,7 +10,7 @@ use anvil_env::dispatch::ToolEnv;
 use anvil_env::process::repair_console_mojibake;
 use serde::Serialize;
 
-use crate::diag::{describe_stop_reason, parse_lldb, strip_ansi, LldbOutcome};
+use crate::diag::{describe_stop_reason, parse_lldb, strip_ansi, LldbOutcome, LLDB_FRAME_MARKER, LLDB_RUNTIME_MARKER};
 
 use super::program::{missing_dll_message, resolve_program};
 use super::report::{clean_text, is_false, truncate_middle, truncate_tail, VERBOSE_OUTPUT_CHARS};
@@ -20,9 +20,29 @@ use super::{path_fallback_warning, require_tool, CallContext, ToolchainSource};
 const DEBUG_TRANSCRIPT_CHARS: usize = 4_000;
 /// Program output kept next to a crash or panic.
 const DEBUG_OUTPUT_CHARS: usize = 1_500;
-/// Selects the first frame whose source file exists here (skips the CRT, `abort`, Rust's `std`).
-/// `anvil-frame` is [`crate::diag::LLDB_FRAME_MARKER`].
-const SELECT_USER_FRAME: &str = "import os; f=next((x for x in lldb.thread if x.line_entry.IsValid() and os.path.isfile(x.line_entry.file.fullpath or '') and not any(d in x.line_entry.file.fullpath for d in ('rustlib', 'toolchains'))), None); print('anvil-frame %d' % (f.idx if f else 0)); f and lldb.thread.SetSelectedFrame(f.idx)";
+/// Frames the script looks at; deeper backtraces are shortened anyway.
+const SCRIPT_FRAMES: usize = 100;
+
+/// LLDB `script` that lists the frames of the runtime (`anvil-runtime 0,1,2`: Rust's `std`, libc++, the
+/// CRT startup) and finds the first one whose source file exists here and is not one of those
+/// (`anvil-frame 3`). With `select`, that frame becomes the current one.
+fn frame_script(toolchains: &Path, select: bool) -> String {
+    let toolchains = toolchains.display().to_string().replace('\\', "/").to_lowercase();
+    let toolchains = toolchains.replace('\'', "\\'");
+    let find = format!(
+        "import os, itertools; \
+         fs=[(x.idx, (x.line_entry.file.fullpath or '').replace(chr(92), '/').lower()) for x in itertools.islice(lldb.thread, {SCRIPT_FRAMES})]; \
+         rt=[i for i, p in fs if p.startswith(('/rustc/', '/home/runner/work/llvm-mingw/', '{toolchains}/')) or '/rustlib/src/rust/' in p]; \
+         print('{LLDB_RUNTIME_MARKER}' + ','.join(map(str, rt)))"
+    );
+    if !select {
+        return find;
+    }
+    format!(
+        "{find}; u=next((i for i, p in fs if i not in rt and os.path.isfile(p)), 0); \
+         print('{LLDB_FRAME_MARKER}%d' % u); u and lldb.thread.SetSelectedFrame(u)"
+    )
+}
 
 pub struct DebugRequest {
     pub program: PathBuf,
@@ -257,8 +277,9 @@ struct DebugSetup {
     rust_formatters: Option<PathBuf>,
     /// Stop where a Rust panic starts, while its caller is still on the stack.
     break_on_panic: bool,
-    /// LLDB can run Python: after a crash, inspect the first frame with source on disk.
-    select_user_frame: bool,
+    /// LLDB can run Python: tell runtime frames apart and, after a crash, inspect the first user
+    /// frame. Holds Anvil's `toolchains` directory.
+    frame_script: Option<PathBuf>,
 }
 
 /// LLDB batch arguments: optional stdin/env, breakpoints, `run`, then backtrace + locals wherever the
@@ -307,19 +328,19 @@ fn lldb_args(req: &DebugRequest, program: &Path, setup: &DebugSetup) -> Vec<Stri
     one("-o", "run".into());
     let inspect = |user_frame: bool| {
         let mut cmds = vec!["thread backtrace".to_string()];
-        if user_frame {
-            cmds.push(format!("script {SELECT_USER_FRAME}"));
+        if let Some(toolchains) = &setup.frame_script {
+            cmds.push(format!("script {}", frame_script(toolchains, user_frame)));
         }
         cmds.push("frame variable".into());
         cmds.extend(req.commands.iter().cloned());
         cmds
     };
     if !req.breakpoints.is_empty() || setup.break_on_panic {
-        for c in inspect(setup.break_on_panic && setup.select_user_frame) {
+        for c in inspect(setup.break_on_panic) {
             one("-o", c);
         }
     }
-    for c in inspect(setup.select_user_frame) {
+    for c in inspect(true) {
         one("-k", c);
     }
     one("-k", "quit".into());
@@ -546,7 +567,7 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
             .filter(|p| rust && p.is_file()),
         // With breakpoints the caller chose where to stop; a caught panic must not come first.
         break_on_panic: rust && req.breakpoints.is_empty(),
-        select_user_frame: own_lldb,
+        frame_script: own_lldb.then(|| layout.toolchains_dir()),
     };
     let args = lldb_args(req, &program, &setup);
     let mut cmd = Command::new(&lldb.path);
@@ -574,11 +595,13 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
     let mut outcome = parse_lldb(&format!("{before}\n(lldb) errors\n{stderr}"));
     // LLDB reports the launch late: a program killed by the timeout did run.
     outcome.launched |= out.timed_out() && stdout.lines().any(|l| l == "(lldb) run");
+    let state = debug_state(&outcome, setup.break_on_panic, out.timed_out(), out.cancelled);
     if !ctx.verbose {
+        // A panic starts in the runtime; any other stop there is worth showing.
+        outcome.drop_runtime_frames(state != DebugState::Panicked);
         outcome.shorten_backtrace();
         outcome.shorten_variables();
     }
-    let state = debug_state(&outcome, setup.break_on_panic, out.timed_out(), out.cancelled);
     let printed = format!("{}\n{}", program_output(&stdout), program_stderr.trim_end());
     let printed = printed.trim_matches('\n');
     let mut summary = debug_summary(&outcome, state, !req.breakpoints.is_empty(), printed, req.timeout);

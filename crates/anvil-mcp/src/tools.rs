@@ -18,8 +18,13 @@ use crate::toolchain::{
 };
 
 const MAX_REFS: usize = 100;
-/// Diagnostics returned per file by `lsp_diagnostics` (errors first).
-const MAX_LSP_DIAGNOSTICS: usize = 40;
+/// Errors, and warnings or hints, that `lsp_diagnostics` returns per file.
+const MAX_LSP_ERRORS: usize = 40;
+const MAX_LSP_WARNINGS: usize = 20;
+/// Warnings shown of one code when there are more than [`MAX_LSP_WARNINGS`].
+const LSP_EXAMPLES_PER_CODE: usize = 5;
+/// Diagnostics per file with `verbose: true`.
+const MAX_VERBOSE_LSP_DIAGNOSTICS: usize = 200;
 /// Workspace symbol search results kept (ranked best first).
 const MAX_WORKSPACE_SYMBOLS: usize = 50;
 /// Default byte cap on `rust-analyzer/expandMacro` output (full output with `verbose: true`).
@@ -168,22 +173,68 @@ const MODE_PROP: &str = "check = only report; fix = rewrite the files.";
 /// One topic per embedded guide; a unit test keeps it in sync with `agent_skills::managed_names()`.
 const GUIDE_READ_DESC: &str = "Read a built-in Anvil guide (same content as synced skills; skip if already loaded): anvil-toolkit (setup/MCP), rust-systems (Rust), c-modern (C), cpp-modern (C++), cmake-ninja-debug (CMake/Ninja/LLDB).";
 
+/// What `lsp_diagnostics` shows of one file.
+struct LspListing {
+    shown: Vec<anvil_lsp::DiagnosticItem>,
+    omitted: usize,
+    /// All warnings by code, when some were left out.
+    warnings_by_code: BTreeMap<String, usize>,
+}
+
+impl LspListing {
+    fn count(&self) -> usize {
+        self.shown.len() + self.omitted
+    }
+
+    fn describe_omitted(&self, payload: &mut Value) {
+        if self.omitted > 0 {
+            payload["omitted"] = json!(self.omitted);
+        }
+        if !self.warnings_by_code.is_empty() {
+            payload["warnings_by_code"] = json!(self.warnings_by_code);
+        }
+    }
+}
+
 /// Leave out what only an editor needs: rust-analyzer repeats every note of a diagnostic as a
 /// separate `hint` pointing back to it, and the parent already lists them in `related`.
-/// Returns what to show and how many real diagnostics were left out.
-fn compact_lsp_diagnostics(mut items: Vec<anvil_lsp::DiagnosticItem>) -> (Vec<anvil_lsp::DiagnosticItem>, usize) {
+/// A long list keeps its errors and a few examples of every other code.
+fn compact_lsp_diagnostics(mut items: Vec<anvil_lsp::DiagnosticItem>, verbose: bool) -> LspListing {
     items.retain(|d| !(d.severity == "hint" && d.related.iter().any(|r| r.ends_with(": original diagnostic"))));
-    if items.len() <= MAX_LSP_DIAGNOSTICS {
-        return (items, 0);
+    let total = items.len();
+    let mut warnings_by_code = BTreeMap::new();
+    for d in items.iter().filter(|d| d.severity == "warning") {
+        *warnings_by_code
+            .entry(d.code.clone().unwrap_or_else(|| "other".into()))
+            .or_insert(0) += 1;
     }
-    items.sort_by_key(|d| match d.severity.as_str() {
-        "error" => 0,
-        "warning" => 1,
-        _ => 2,
-    });
-    let omitted = items.len() - MAX_LSP_DIAGNOSTICS;
-    items.truncate(MAX_LSP_DIAGNOSTICS);
-    (items, omitted)
+    let (mut errors, mut others): (Vec<_>, Vec<_>) = items.into_iter().partition(|d| d.severity == "error");
+    if verbose {
+        errors.truncate(MAX_VERBOSE_LSP_DIAGNOSTICS);
+        others.truncate(MAX_VERBOSE_LSP_DIAGNOSTICS - errors.len());
+    } else {
+        errors.truncate(MAX_LSP_ERRORS);
+        if others.len() > MAX_LSP_WARNINGS {
+            others.sort_by_key(|d| d.severity != "warning");
+            let mut seen: BTreeMap<(String, Option<String>), usize> = BTreeMap::new();
+            others.retain(|d| {
+                let nth = seen.entry((d.severity.clone(), d.code.clone())).or_insert(0);
+                *nth += 1;
+                *nth <= LSP_EXAMPLES_PER_CODE
+            });
+            others.truncate(MAX_LSP_WARNINGS);
+        }
+    }
+    errors.append(&mut others);
+    let omitted = total - errors.len();
+    if omitted == 0 {
+        warnings_by_code.clear();
+    }
+    LspListing {
+        shown: errors,
+        omitted,
+        warnings_by_code,
+    }
 }
 
 fn env_prop() -> Value {
@@ -455,7 +506,8 @@ impl ToolRegistry {
                     "properties": {
                         "file": { "type": "string", "description": "Source/header path." },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Multiple files (batch)." },
-                        "wait_ms": { "type": "integer", "description": "Wait budget ms (15000 Rust, 8000 C/C++)." }
+                        "wait_ms": { "type": "integer", "description": "Wait budget ms (15000 Rust, 8000 C/C++)." },
+                        "verbose": { "type": "boolean", "description": "List up to 200." }
                     }
                 }
             }),
@@ -1215,18 +1267,16 @@ impl ToolRegistry {
                                 any_busy = self.lsp.busy(&path);
                             }
                         }
-                        let (shown, omitted) = compact_lsp_diagnostics(res.items);
+                        let listing = compact_lsp_diagnostics(res.items, ctx.verbose);
                         let mut entry = json!({
                             "file": path,
                             "complete": res.complete,
-                            "count": shown.len() + omitted,
+                            "count": listing.count(),
                             "error_count": errors,
                             "warning_count": warnings,
-                            "diagnostics": shown
+                            "diagnostics": listing.shown
                         });
-                        if omitted > 0 {
-                            entry["omitted"] = json!(omitted);
-                        }
+                        listing.describe_omitted(&mut entry);
                         per_file.push(entry);
                     }
                     Err(anvil_lsp::LspError::Cancelled) => return ToolCallOutcome::err("request cancelled"),
@@ -1276,19 +1326,17 @@ impl ToolRegistry {
             Ok(res) => {
                 let errors = res.items.iter().filter(|d| d.severity == "error").count();
                 let warnings = res.items.iter().filter(|d| d.severity == "warning").count();
-                let (shown, omitted) = compact_lsp_diagnostics(res.items);
+                let listing = compact_lsp_diagnostics(res.items, ctx.verbose);
                 let mut payload = json!({
                     "ok": true,
                     "file": path,
                     "complete": res.complete,
-                    "count": shown.len() + omitted,
+                    "count": listing.count(),
                     "error_count": errors,
                     "warning_count": warnings,
-                    "diagnostics": shown
+                    "diagnostics": listing.shown
                 });
-                if omitted > 0 {
-                    payload["omitted"] = json!(omitted);
-                }
+                listing.describe_omitted(&mut payload);
                 let busy = if res.complete {
                     None
                 } else {
@@ -2083,6 +2131,35 @@ fn truncate_expansion(text: &mut String, max_bytes: usize) -> bool {
 mod tests {
     use super::*;
     use anvil_lsp::SymbolItem;
+
+    #[test]
+    fn long_warning_lists_show_examples_of_every_code() {
+        let item = |line: u32, severity: &str, code: &str| anvil_lsp::DiagnosticItem {
+            line,
+            col: 1,
+            end_line: line,
+            end_col: 2,
+            severity: severity.into(),
+            code: Some(code.into()),
+            source: None,
+            message: "m".into(),
+            related: Vec::new(),
+            fixes: Vec::new(),
+        };
+        let mut items: Vec<_> = (1..=600).map(|l| item(l, "warning", "unused_variables")).collect();
+        items.push(item(601, "error", "E0382"));
+        items.push(item(602, "warning", "dead_code"));
+        let list = compact_lsp_diagnostics(items.clone(), false);
+        let lines: Vec<u32> = list.shown.iter().map(|d| d.line).collect();
+        assert_eq!(lines, [601, 1, 2, 3, 4, 5, 602]);
+        assert_eq!((list.count(), list.omitted), (602, 595));
+        assert_eq!(list.warnings_by_code["unused_variables"], 600);
+
+        let all = compact_lsp_diagnostics(items.clone(), true);
+        assert_eq!((all.shown.len(), all.shown[0].line), (MAX_VERBOSE_LSP_DIAGNOSTICS, 601));
+        let few = compact_lsp_diagnostics(items.split_off(582), false);
+        assert_eq!((few.shown.len(), few.omitted, few.warnings_by_code.len()), (20, 0, 0));
+    }
 
     fn sym(name: &str, file: &str) -> SymbolItem {
         SymbolItem {

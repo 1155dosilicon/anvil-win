@@ -2254,3 +2254,48 @@ fn real_debug_run_finds_the_user_frame_of_an_assert() {
     let (payload, _) = call_tool(&registry, "debug_run", args);
     assert_eq!(payload["state"], "breakpoint", "{payload}");
 }
+
+#[test]
+fn real_debug_run_shows_only_the_program_in_a_rust_panic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().to_path_buf();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"boom\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src").join("main.rs"),
+        "fn pick(v: &[i32], i: usize) -> i32 {\n    v[i]\n}\n\nfn main() {\n    println!(\"{}\", pick(&[], 3));\n}\n",
+    )
+    .unwrap();
+    let Some(registry) = real_registry(
+        "real_debug_run_shows_only_the_program_in_a_rust_panic",
+        "../rust/bin/cargo.exe",
+        &ws,
+        ws.join("sandbox"),
+    ) else {
+        return;
+    };
+    let (payload, err) = call_tool(&registry, "rust_cargo", json!({ "action": "build" }));
+    assert!(!err, "{payload}");
+    let args = json!({ "program": "target/debug/boom.exe" });
+    let (payload, _) = call_tool(&registry, "debug_run", args);
+    assert_eq!(payload["state"], "panicked", "{payload}");
+    let functions: Vec<&str> = payload["backtrace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["function"].as_str().unwrap())
+        .collect();
+    assert!(
+        matches!(functions[..], [pick, main] if pick.starts_with("boom::pick") && main.starts_with("boom::main")),
+        "{payload}"
+    );
+    assert!(payload["frames_omitted"].as_u64().unwrap() > 10, "{payload}");
+    assert!(payload["variables"].to_string().contains("i = 3"), "{payload}");
+    let args = json!({ "program": "target/debug/boom.exe", "verbose": true });
+    let (payload, _) = call_tool(&registry, "debug_run", args);
+    assert!(payload["backtrace"].as_array().unwrap().len() > 10, "{payload}");
+}
