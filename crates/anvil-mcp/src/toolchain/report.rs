@@ -9,7 +9,7 @@ use anvil_env::process::Captured;
 use serde::Serialize;
 
 use crate::diag::{
-    compact_template_errors, describe_crash, first_error_line, sanitizer_summary, strip_asan_shadow,
+    compact_template_errors, describe_crash, failure_headline, first_error_line, sanitizer_summary, strip_asan_shadow,
     CompilerDiagnostic, TestFailure, TestSummary,
 };
 
@@ -330,9 +330,7 @@ fn summarize(
     if let Some(t) = &p.tests {
         if t.failed > 0 {
             let f = t.failures.first();
-            let first_line = f
-                .map(|f| f.message.lines().next().unwrap_or("").to_string())
-                .unwrap_or_default();
+            let first_line = f.map(|f| failure_headline(&f.message)).unwrap_or_default();
             return format!(
                 "{label}: {} of {} tests failed{}{}. First failure: {}{}",
                 t.failed,

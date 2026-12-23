@@ -1549,6 +1549,24 @@ pub fn first_error_line(texts: &[&str]) -> Option<String> {
     })
 }
 
+/// One line of a test failure for summaries. CTest's status alone (`Failed`) says nothing: take the
+/// line of the test's output that names the problem, else the last one it printed.
+pub fn failure_headline(message: &str) -> String {
+    const PROBLEM: &[&str] = &["assert", "error:", ": failure", "expected"];
+    let mut lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or_default();
+    if first != "Failed" {
+        return first.to_string();
+    }
+    let output: Vec<&str> = lines.collect();
+    let names_problem = |l: &&&str| {
+        let lower = l.to_ascii_lowercase();
+        PROBLEM.iter().any(|p| lower.contains(p))
+    };
+    let line = output.iter().find(names_problem).or(output.last()).copied();
+    clip(line.unwrap_or(first), 200)
+}
+
 /// Remove ANSI escapes: CSI (`ESC[31m`) and OSC (`ESC]0;title BEL`).
 pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -2104,6 +2122,27 @@ mod tests {
             "a::operator->()",
         ] {
             assert_eq!(short(same), same);
+        }
+    }
+
+    #[test]
+    fn failure_headlines_say_what_went_wrong() {
+        for (message, headline) in [
+            ("Failed\nesperado 10, veio 9.0", "esperado 10, veio 9.0"),
+            (
+                "Failed\nstart\nt.cpp:6: expected 4, got 5\nbye",
+                "t.cpp:6: expected 4, got 5",
+            ),
+            (
+                "Failed\n[ RUN ] a.b\na.cpp:5: Failure\n1 FAILED TEST",
+                "a.cpp:5: Failure",
+            ),
+            ("Failed", "Failed"),
+            ("Exception: SegFault\nlog", "Exception: SegFault"),
+            ("assertion failed: x\nmore", "assertion failed: x"),
+            ("", ""),
+        ] {
+            assert_eq!(failure_headline(message), headline);
         }
     }
 
