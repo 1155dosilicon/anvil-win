@@ -301,20 +301,81 @@ fn decode_output(bytes: &[u8]) -> String {
 /// `activeCodePage` manifest, so its own ANSI code page is 65001 whatever the system's.
 /// `None` for UTF-8 and Unicode-only locales.
 fn system_ansi_code_page() -> Option<u32> {
-    use windows_sys::Win32::Globalization::{
-        GetLocaleInfoEx, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_RETURN_NUMBER,
-    };
+    system_code_page(windows_sys::Win32::Globalization::LOCALE_IDEFAULTANSICODEPAGE)
+}
+
+/// Code page `kind` (`LOCALE_IDEFAULT*CODEPAGE`) of the system locale.
+fn system_code_page(kind: u32) -> Option<u32> {
+    use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_RETURN_NUMBER};
     let mut cp: u32 = 0;
     // SAFETY: with LOCALE_RETURN_NUMBER the buffer receives one u32, i.e. two UTF-16 units.
     let n = unsafe {
         GetLocaleInfoEx(
             LOCALE_NAME_SYSTEM_DEFAULT,
-            LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+            kind | LOCALE_RETURN_NUMBER,
             std::ptr::from_mut(&mut cp).cast(),
             2,
         )
     };
     (n > 0 && cp != 0 && cp != 65001).then_some(cp)
+}
+
+/// Undo UTF-8 text that a console decoded with the system OEM code page (`├®` back to `é`).
+/// LLDB runs the program in a pseudoconsole, which reads its UTF-8 output that way.
+pub fn repair_console_mojibake(text: &str) -> String {
+    use windows_sys::Win32::Globalization::LOCALE_IDEFAULTCODEPAGE;
+    match system_code_page(LOCALE_IDEFAULTCODEPAGE) {
+        Some(cp) if !text.is_ascii() => repair_mojibake(text, cp),
+        _ => text.to_string(),
+    }
+}
+
+/// Every run of non-ASCII characters whose `cp` bytes are valid UTF-8 is replaced by that
+/// text. Correct text is kept: its `cp` bytes are practically never valid UTF-8.
+fn repair_mojibake(text: &str, cp: u32) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| !c.is_ascii()) {
+        let (ascii, tail) = rest.split_at(start);
+        let (run, after) = tail.split_at(tail.find(|c: char| c.is_ascii()).unwrap_or(tail.len()));
+        out.push_str(ascii);
+        match encode_code_page(run, cp).and_then(|bytes| String::from_utf8(bytes).ok()) {
+            Some(fixed) => out.push_str(&fixed),
+            None => out.push_str(run),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `text` encoded with Windows code page `cp`; `None` if it has characters `cp` lacks.
+fn encode_code_page(text: &str, cp: u32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Globalization::{WideCharToMultiByte, WC_NO_BEST_FIT_CHARS};
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let len = i32::try_from(wide.len()).ok().filter(|n| *n > 0)?;
+    // No supported code page needs more than 4 bytes per UTF-16 unit.
+    let mut bytes = vec![0u8; wide.len().checked_mul(4)?];
+    let capacity = i32::try_from(bytes.len()).ok()?;
+    let mut lossy = 0;
+    // SAFETY: `wide` is valid for `len` units and `bytes` for `capacity` bytes.
+    let written = unsafe {
+        WideCharToMultiByte(
+            cp,
+            WC_NO_BEST_FIT_CHARS,
+            wide.as_ptr(),
+            len,
+            bytes.as_mut_ptr(),
+            capacity,
+            std::ptr::null(),
+            &mut lossy,
+        )
+    };
+    if written <= 0 || lossy != 0 {
+        return None;
+    }
+    bytes.truncate(written as usize);
+    Some(bytes)
 }
 
 /// `bytes` decoded with Windows code page `cp` (`MultiByteToWideChar`).
@@ -527,6 +588,17 @@ mod tests {
     fn tail_keeps_last_lines() {
         assert_eq!(tail_lines("a\n\nb\nc\n", 2), "b | c");
         assert_eq!(tail_lines("", 3), "");
+    }
+
+    #[test]
+    fn console_mojibake_is_repaired_and_correct_text_kept() {
+        for (cp, original) in [(850, "linha é: ação €"), (437, "olá, 日本"), (850, "ascii")] {
+            let garbled = decode_code_page(original.as_bytes(), cp).unwrap();
+            assert_eq!(repair_mojibake(&garbled, cp), original, "cp{cp}: {garbled}");
+        }
+        // Paths that LLDB itself prints correctly share the transcript with garbled output.
+        assert_eq!(repair_mojibake("C:\\ção\\á.exe ├®", 850), "C:\\ção\\á.exe é");
+        assert_eq!(repair_mojibake("日本 é", 850), "日本 é");
     }
 
     #[test]

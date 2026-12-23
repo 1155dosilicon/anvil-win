@@ -1603,7 +1603,7 @@ impl ToolRegistry {
                 .lsp
                 .code_actions_with_cancel(&path, (line, col), (end_line, end_col), Some(&ctx.cancel))
             {
-                Ok(actions) => {
+                Ok((actions, complete)) => {
                     let empty = actions.is_empty();
                     let mut payload = json!({
                         "ok": true,
@@ -1612,6 +1612,11 @@ impl ToolRegistry {
                     });
                     if !empty {
                         payload["hint"] = json!("call again with `apply: <index>` to apply one");
+                    }
+                    if !complete {
+                        payload["complete"] = json!(false);
+                        payload["hint"] =
+                            json!("the compiler check is still running: call again to include its quick fixes");
                     }
                     ToolCallOutcome::ok(self.annotate_busy(payload, self.busy_for_single_file(&path, empty), empty))
                 }

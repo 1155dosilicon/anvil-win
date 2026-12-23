@@ -2112,3 +2112,35 @@ fn real_debug_run_shortens_and_explains_stack_overflows() {
         "main stays visible: {payload}"
     );
 }
+
+/// LLDB's pseudoconsole used to hand back `é` as `├®` (OEM code page), with cursor escapes.
+#[test]
+fn real_debug_run_keeps_utf8_program_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ação");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("out.c"),
+        "#include <stdio.h>\nint main(void) { fputs(\"saída é ação\\n\", stderr); return 5; }\n",
+    )
+    .unwrap();
+    let Some(registry) = real_registry(
+        "real_debug_run_keeps_utf8_program_output",
+        "bin/lldb.exe",
+        &ws,
+        tmp.path().join("sandbox"),
+    ) else {
+        return;
+    };
+    let (payload, err) = call_tool(&registry, "cc_build", json!({ "file": "out.c" }));
+    assert!(!err, "{payload}");
+    let (payload, _) = call_tool(&registry, "debug_run", json!({ "program": "out.exe" }));
+    assert_eq!(payload["exit_status"], 5, "{payload}");
+    let transcript = payload["transcript"].as_str().unwrap();
+    assert!(transcript.contains("saída é ação"), "{transcript}");
+    assert!(
+        transcript.contains("\\ação\\out.exe"),
+        "paths stay intact: {transcript}"
+    );
+    assert!(!transcript.contains('\u{1b}'), "{transcript}");
+}

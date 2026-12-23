@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
+use anvil_env::process::repair_console_mojibake;
 use serde::Serialize;
 
-use crate::diag::{describe_stop_reason, parse_lldb, LldbOutcome};
+use crate::diag::{describe_stop_reason, parse_lldb, strip_ansi, LldbOutcome};
 
 use super::program::resolve_program;
 use super::report::{clean_text, is_false, truncate_tail, VERBOSE_OUTPUT_CHARS};
@@ -298,6 +299,23 @@ fn debug_summary(o: &LldbOutcome, timed_out: bool, cancelled: bool, timeout: Dur
     }
 }
 
+/// LLDB relays the program's output through a pseudoconsole, which adds cursor escapes and
+/// padding and decodes UTF-8 with the OEM code page: undo all three.
+fn clean_transcript(raw: &str) -> String {
+    let text = clean_text(raw);
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            if line.contains('\u{1b}') {
+                strip_ansi(line).trim_end().to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    repair_console_mojibake(&lines.join("\n"))
+}
+
 /// Run a program under `lldb -b`: stops at breakpoints or crashes and returns the stop
 /// reason, a parsed backtrace and frame-0 locals.
 pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, String> {
@@ -324,7 +342,7 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
     let out = ctx
         .run(&mut cmd, req.timeout, "lldb", None)
         .map_err(|e| format!("failed to run lldb: {e}"))?;
-    let raw_transcript = clean_text(&format!("{}\n{}", out.stdout, out.stderr));
+    let raw_transcript = clean_transcript(&format!("{}\n{}", out.stdout, out.stderr));
     let mut outcome = parse_lldb(&raw_transcript);
     if !ctx.verbose {
         outcome.shorten_backtrace();
@@ -365,6 +383,12 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pseudoconsole_escapes_are_removed_from_the_transcript() {
+        let raw = "(lldb) run\r\n\u{1b}]0;app.exe\u{7}index is 6\u{1b}[?25l\r\nnote: x   \u{1b}[25;78H\u{1b}[?25h\r\nkept  \r\n";
+        assert_eq!(clean_transcript(raw), "(lldb) run\nindex is 6\nnote: x\nkept  \n");
+    }
 
     #[test]
     fn lldb_arguments_cover_breakpoints_and_crashes() {

@@ -710,21 +710,35 @@ impl LspPool {
 
     /// List the code actions (quick fixes, refactorings) available for a 1-based range.
     pub fn code_actions(&self, file: &Path, start: (u32, u32), end: (u32, u32)) -> Result<Vec<CodeActionItem>> {
-        self.code_actions_with_cancel(file, start, end, None)
+        Ok(self.code_actions_with_cancel(file, start, end, None)?.0)
     }
 
+    /// Wait (bounded) for current diagnostics: compiler quick fixes come from them, so asking
+    /// earlier returns only refactorings. `false` when they were not complete in time.
+    fn settle_diagnostics(&self, client: &LspClient, file: &Path, cancel: Option<&AtomicBool>) -> Result<bool> {
+        self.settle(client, false, cancel)?;
+        let wait = match client.kind() {
+            LanguageKind::Rust => DEFAULT_RUST_DIAG_WAIT,
+            LanguageKind::Cpp => DEFAULT_DIAG_WAIT,
+        };
+        Ok(client.diagnostics_with_cancel(file, wait, cancel)?.complete)
+    }
+
+    /// Like [`Self::code_actions`]; the flag is `false` when the file's diagnostics were still
+    /// being computed, so quick fixes may be missing.
     pub fn code_actions_with_cancel(
         &self,
         file: &Path,
         start: (u32, u32),
         end: (u32, u32),
         cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<CodeActionItem>> {
+    ) -> Result<(Vec<CodeActionItem>, bool)> {
         check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, false, cancel)?;
+        let complete = self.settle_diagnostics(&client, &abs, cancel)?;
         let actions = client.code_actions_with_cancel(&abs, start, end, self.req_timeout, cancel)?;
-        Ok(actions.iter().enumerate().map(|(i, a)| describe_action(i, a)).collect())
+        let items = actions.iter().enumerate().map(|(i, a)| describe_action(i, a)).collect();
+        Ok((items, complete))
     }
 
     /// Apply the code action picked by `index` (from [`Self::code_actions`]) or by `title`.
@@ -750,7 +764,7 @@ impl LspPool {
     ) -> Result<CodeActionOutcome> {
         check_cancel(cancel)?;
         let (abs, client) = self.file_client(file)?;
-        self.settle(&client, false, cancel)?;
+        self.settle_diagnostics(&client, &abs, cancel)?;
         let actions = client.code_actions_with_cancel(&abs, start, end, self.req_timeout, cancel)?;
         let picked = match (index, title) {
             (Some(i), _) => actions.get(i),

@@ -1303,7 +1303,7 @@ pub fn first_error_line(texts: &[&str]) -> Option<String> {
     })
 }
 
-/// Remove ANSI color escapes (`ESC[31m`).
+/// Remove ANSI escapes: CSI (`ESC[31m`) and OSC (`ESC]0;title BEL`).
 pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -1312,6 +1312,15 @@ pub fn strip_ansi(text: &str) -> String {
             chars.next();
             for n in chars.by_ref() {
                 if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\u{1b}' && chars.peek() == Some(&']') {
+            // Ends with BEL or `ESC \`.
+            while let Some(n) = chars.next() {
+                if n == '\u{7}' || (n == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
                     break;
                 }
             }

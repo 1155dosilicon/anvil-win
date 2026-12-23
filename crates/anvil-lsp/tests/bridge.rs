@@ -869,6 +869,46 @@ fn real_servers_rename_code_actions_and_readiness() {
     pool.shutdown_all();
 }
 
+/// The first `code_actions` call on a cold rust-analyzer used to come back before
+/// `cargo check` finished, without the compiler's quick fixes.
+#[test]
+fn real_rust_code_actions_include_compiler_fixes_on_the_first_call() {
+    let layout = real_layout();
+    let ra = layout
+        .toolchain_dir("rust")
+        .join("bin")
+        .join(format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX));
+    if !ra.is_file() {
+        skip_real(
+            "real_rust_code_actions_include_compiler_fixes_on_the_first_call",
+            "Anvil toolchains not installed",
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("cold_fix");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"cold_fix\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let main = ws.join("src").join("main.rs");
+    std::fs::write(&main, "fn main() {\n    let mut y = 1;\n    println!(\"{y}\");\n}\n").unwrap();
+
+    let pool = LspPool::new(layout, Some(ws));
+    // On a busy machine the check can outlast the wait: then `complete` is false.
+    let (actions, complete) = poll(
+        || pool.code_actions_with_cancel(&main, (2, 13), (2, 14), None).unwrap(),
+        |(_, complete)| *complete,
+    );
+    assert!(
+        complete && actions.iter().any(|a| a.title == "remove this `mut`"),
+        "{actions:?}"
+    );
+    pool.shutdown_all();
+}
+
 /// clangd renames across files from its background index, which starts only after
 /// the first file is opened. A rename on a cold server used to come back with 1 of
 /// 3 files and `ok`; now it waits for the index, and never writes a partial rename.
