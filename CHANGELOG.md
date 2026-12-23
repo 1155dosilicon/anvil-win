@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.7.11
+- **MCP (`anvil-mcp`):** the `cc_test` summary gives the reason of the first failure, taken from the test's output (`fail: t.cpp:6: expected 4, got 5`), instead of CTest's bare `Failed`.
+
 ## 0.7.10
 Renames that say what they leave behind, and shorter backtraces inside generic code.
 - **MCP (`anvil-mcp`):**
