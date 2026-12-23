@@ -26,7 +26,8 @@ Visual Studio Build Tools) with shims in `ANVIL_HOME\bin` and an MCP server
   transcripts). All build/test/run/debug tools accept `env`; `cc_build`/`cc_test`
   support first-class `sanitizers` (`address`, `undefined`), `Makefile`
   (`mingw32-make`) and direct NASM (`win64`) assembly; `rust_cargo` supports
-  `clippy_fix` and `cached_crates` (inspect offline cache); `debug_run` accepts
+  `clippy_fix`, `clean` and `cached_crates` (search the offline cache by `package`);
+  `debug_run` accepts
   `stdin`, conditional/ignore-count breakpoints (`file:line ignore N if expr`)
   and reports `unresolved_breakpoints`. Check `tools/list` for exact parameters:
   an undeclared name (e.g. `path` for `workspace`) is rejected with the valid

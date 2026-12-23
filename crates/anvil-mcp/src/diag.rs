@@ -265,6 +265,10 @@ pub fn parse_rustc_message(msg: &Value) -> Option<CompilerDiagnostic> {
         let clevel = child.get("level").and_then(Value::as_str).unwrap_or("note");
         let cmsg = child.get("message").and_then(Value::as_str).unwrap_or("").trim();
         let cspans: &[Value] = child.get("spans").and_then(Value::as_array).map_or(&[], Vec::as_slice);
+        // Clippy's documentation link only repeats the lint name, already in `code`.
+        if cmsg.starts_with("for further information visit https://rust-lang.github.io/rust-clippy/") {
+            continue;
+        }
         let fixes: Vec<Fix> = cspans.iter().filter_map(span_fix).collect();
         let mut note = format!("{clevel}: {cmsg}");
         if let [only] = fixes.as_slice() {
@@ -865,6 +869,7 @@ pub fn is_output_locked_message(lower: &str) -> bool {
     let open_err = lower.contains("cannot open output file")
         || lower.contains("failed to open")
         || lower.contains("cannot open ")
+        || lower.contains("failed to remove file")
         || lower.contains("lnk1104");
     let access_err = lower.contains("permission denied")
         || lower.contains("access is denied")
@@ -909,7 +914,9 @@ fn clip(text: &str, max: usize) -> String {
 /// Shorten test output to about [`MAX_FAILURE_MESSAGE`], keeping the start and, mostly, the end:
 /// a test that logs a lot prints its failure last.
 fn clip_failure(text: &str) -> String {
-    let t = text.trim();
+    // ASan's shadow dump is about as long as the whole budget and is printed last.
+    let stripped = strip_asan_shadow(text);
+    let t = stripped.as_deref().unwrap_or(text).trim();
     if t.len() <= MAX_FAILURE_MESSAGE {
         return t.to_string();
     }
@@ -1249,6 +1256,37 @@ pub fn sanitizer_summary(stderr: &str) -> Option<String> {
         ));
     }
     summaries.last().map(|(_, rest)| clip(&native_path(rest), 300))
+}
+
+/// `text` without ASan's `Shadow bytes around the buggy address` dump and its legend (~1.4 KB per
+/// report that the error, stacks and `SUMMARY` already explain); `None` when there is none.
+pub fn strip_asan_shadow(text: &str) -> Option<String> {
+    const DUMP: &str = "Shadow bytes around the buggy address";
+    const LEGEND: &str = "Shadow byte legend";
+    if !text.contains(DUMP) {
+        return None;
+    }
+    let is_hex_bytes = |s: &str| {
+        s.split_whitespace()
+            .all(|b| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit()))
+    };
+    let mut in_dump = false;
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            if t.starts_with(DUMP) || t.starts_with(LEGEND) {
+                in_dump = true;
+                return false;
+            }
+            // `=>0x100480020000: fa fa 00 00[fa]fa` or `Heap left redzone:       fa`.
+            let is_row = t.trim_start_matches("=>").starts_with("0x")
+                || (line.starts_with(' ') && t.split_once(':').is_some_and(|(_, bytes)| is_hex_bytes(bytes)));
+            in_dump = in_dump && is_row;
+            !in_dump
+        })
+        .collect();
+    Some(kept.join("\n"))
 }
 
 /// First line of `texts` that reports an error (`Error: no checks enabled.`,
@@ -2062,6 +2100,37 @@ mod tests {
         assert!(describe_crash(-1073741819).unwrap().contains("access violation"));
         assert!(describe_crash(STATUS_DLL_NOT_FOUND).unwrap().contains("DLL"));
         assert_eq!(describe_crash(1), None);
+    }
+
+    #[test]
+    fn strips_only_the_asan_shadow_dump() {
+        let dump = "Shadow bytes around the buggy address:\n\
+                    \x20 0x10048001ff80: 00 00 00 00 00 00 00 00\n\
+                    =>0x100480020000: fa fa 00 00 fa fa 00 00[fa]fa\n\
+                    \x20 0x100480020080: fa fa fa fa fa fa fa fa\n\
+                    Shadow byte legend (one shadow byte represents 8 application bytes):\n\
+                    \x20 Addressable:           00\n\
+                    \x20 Partially addressable: 01 02 03 04 05 06 07 \n\
+                    \x20 Right alloca redzone:    cb\n";
+        let head =
+            "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n    #0 0x7ff6 in main a.c:2:54\n";
+        let report = format!("{head}{dump}==1==ABORTING\n  after: 00\n");
+        assert_eq!(
+            strip_asan_shadow(&report).as_deref(),
+            Some(format!("{head}==1==ABORTING\n  after: 00").as_str())
+        );
+        // `halt_on_error=0` prints several reports.
+        let twice = strip_asan_shadow(&format!("{report}{report}")).unwrap();
+        assert_eq!(twice.matches("ERROR: AddressSanitizer").count(), 2);
+        assert!(!twice.contains("fa fa") && !twice.contains("legend"), "{twice}");
+        assert_eq!(strip_asan_shadow("  0x10: 00 00\n"), None);
+
+        // Test failures have a small budget: it goes to the error, not to the dump.
+        let clipped = clip_failure(&format!("{head}{}\n{}==1==ABORTING", "x".repeat(200), dump.repeat(5)));
+        assert!(
+            clipped.contains("#0 0x7ff6 in main") && !clipped.contains("omitted"),
+            "{clipped}"
+        );
     }
 
     #[test]

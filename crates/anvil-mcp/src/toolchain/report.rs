@@ -7,7 +7,9 @@ use std::time::Duration;
 use anvil_env::process::Captured;
 use serde::Serialize;
 
-use crate::diag::{describe_crash, first_error_line, sanitizer_summary, CompilerDiagnostic, TestSummary};
+use crate::diag::{
+    describe_crash, first_error_line, sanitizer_summary, strip_asan_shadow, CompilerDiagnostic, TestSummary,
+};
 
 use super::{CallContext, ToolchainSource};
 
@@ -87,7 +89,8 @@ pub struct ToolchainRunReport {
     pub truncated: bool,
     /// A failed run's raw output was left out because `diagnostics`/`tests` already
     /// explain the failure; pass `verbose: true` to get it. (On success raw output is
-    /// always left out and nothing is flagged.)
+    /// always left out and nothing is flagged.) Also set when only ASan's shadow-byte
+    /// dump was removed from a program's output.
     #[serde(skip_serializing_if = "is_false")]
     pub output_omitted: bool,
     /// Internal signal for the MCP dispatcher: `compile_commands.json` was generated or
@@ -323,8 +326,18 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
     } else {
         FAIL_OUTPUT_CHARS
     };
-    let raw_stdout = clean_text(&p.stdout);
-    let raw_stderr = clean_text(&p.stderr);
+    let mut raw_stdout = clean_text(&p.stdout);
+    let mut raw_stderr = clean_text(&p.stderr);
+    // Before truncating: the tail that is kept would be the dump, not the error and its stacks.
+    let mut shadow_omitted = false;
+    if p.program && !ctx.verbose {
+        for text in [&mut raw_stdout, &mut raw_stderr] {
+            if let Some(stripped) = strip_asan_shadow(text) {
+                *text = stripped;
+                shadow_omitted = true;
+            }
+        }
+    }
     let has_raw = !raw_stdout.trim().is_empty() || !raw_stderr.trim().is_empty();
     let (stdout, t1) = truncate_tail(raw_stdout.trim_end(), limit);
     let (stderr, t2) = truncate_tail(raw_stderr.trim_end(), limit);
@@ -354,7 +367,7 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
         stdout,
         stderr,
         truncated: t1 || t2,
-        output_omitted: !ok && limit == 0 && has_raw,
+        output_omitted: shadow_omitted || (!ok && limit == 0 && has_raw),
         refresh_clangd: p.refresh_clangd,
     }
 }
@@ -487,6 +500,33 @@ mod tests {
             r.summary,
             "program exited with code 1: AddressSanitizer: heap-buffer-overflow C:\\w\\oob.cpp:4:39 in main"
         );
+
+        // The shadow dump goes before the output is cut, so the error at the top survives.
+        let long_report = |verbose| {
+            let mut p = RunParts::new("oob.exe", "program", ToolchainSource::Anvil, Path::new("C:\\w"));
+            p.program = true;
+            p.status = Some(fail);
+            p.stderr = format!(
+                "==1==ERROR: AddressSanitizer: heap-buffer-overflow\r\n{}Shadow bytes around the buggy address:\r\n{}==1==ABORTING\r\n",
+                "x".repeat(PROGRAM_OUTPUT_CHARS - 200) + "\r\n",
+                "  0x100480020080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa\r\n".repeat(11),
+            );
+            let ctx = CallContext {
+                verbose,
+                ..CallContext::default()
+            };
+            finish_report(&ctx, p)
+        };
+        let r = long_report(false);
+        assert!(r.stderr.starts_with("==1==ERROR"), "{}", r.stderr);
+        assert!(
+            r.stderr.ends_with("==1==ABORTING") && !r.stderr.contains("fa fa"),
+            "{}",
+            r.stderr
+        );
+        assert!(r.output_omitted && !r.truncated);
+        let r = long_report(true);
+        assert!(r.stderr.contains("fa fa") && !r.output_omitted);
 
         // UBSan keeps running: exit code 0, but the finding must reach the summary.
         let ok = Command::new("cmd").args(["/C", "exit 0"]).status().unwrap();

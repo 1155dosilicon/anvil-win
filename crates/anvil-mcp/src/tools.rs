@@ -290,8 +290,8 @@ impl ToolRegistry {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["check", "build", "test", "clippy", "clippy_fix", "doc", "fmt_check", "fmt", "cached_crates"],
-                            "description": "Action (`doc` uses --no-deps; `fmt`/`clippy_fix` write; `cached_crates` lists offline cache, `package` filters)."
+                            "enum": ["check", "build", "test", "clippy", "clippy_fix", "doc", "fmt_check", "fmt", "clean", "cached_crates"],
+                            "description": "Action (`doc` uses --no-deps; `fmt`/`clippy_fix` write; `clean` first stops the rust-analyzer locking `target`; `cached_crates` lists offline cache, `package` filters)."
                         },
                         "workspace": { "type": "string", "description": "Dir with Cargo.toml." },
                         "release": { "type": "boolean", "description": "Pass --release." },
@@ -810,6 +810,11 @@ impl ToolRegistry {
             env,
             timeout: timeout_arg(args, 180),
         };
+        if req.action == "clean" {
+            // rust-analyzer's proc-macro server keeps the derive DLLs in `target` loaded, and Windows
+            // refuses to delete a loaded DLL. The next `lsp_*` call starts it again.
+            self.lsp.invalidate(LanguageKind::Rust, &req.workspace);
+        }
         match run_cargo(&self.layout, &req, ctx) {
             Ok(report) => ToolCallOutcome::report(report.ok, &report),
             Err(e) => ToolCallOutcome::err(e),
@@ -2253,7 +2258,7 @@ mod tests {
                 .any(|v| v == "doc"),
             "rust_cargo must declare `doc` action"
         );
-        for action in ["clippy_fix", "cached_crates"] {
+        for action in ["clippy_fix", "clean", "cached_crates"] {
             assert!(
                 tool("rust_cargo")["inputSchema"]["properties"]["action"]["enum"]
                     .as_array()
@@ -2282,6 +2287,7 @@ mod tests {
         assert!(registry.is_concurrent_read_only("lsp_call_hierarchy", &json!({})));
         assert!(registry.is_concurrent_read_only("rust_cargo", &json!({ "action": "cached_crates" })));
         assert!(!registry.is_concurrent_read_only("rust_cargo", &json!({ "action": "check" })));
+        assert!(!registry.is_concurrent_read_only("rust_cargo", &json!({ "action": "clean" })));
         assert!(registry.is_concurrent_read_only("lsp_rename", &json!({ "apply": false })));
         assert!(!registry.is_concurrent_read_only("lsp_rename", &json!({ "apply": true })));
         assert!(registry.is_concurrent_read_only("lsp_code_actions", &json!({})));

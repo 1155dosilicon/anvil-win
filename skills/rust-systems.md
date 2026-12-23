@@ -8,7 +8,10 @@ description: Build, test, lint and debug Rust on Windows x86_64 with Anvil (offl
 
 1. `rust_cargo`: `check` -> `clippy` / `clippy_fix` -> `test` -> `fmt_check`/`fmt`
    -> `doc` -> `build` (pass `env: {"RUST_BACKTRACE": "1", ...}` when needed;
-   use `cached_crates` with optional `package` filter to inspect offline crates).
+   use `cached_crates` with a `package` filter to search offline crates).
+   Use `clean` instead of a shell `cargo clean`, and before deleting a project:
+   after `lsp_*` calls rust-analyzer keeps the proc-macro DLLs in `target` locked
+   (`os error 5`), and `clean` stops it first.
    Read `summary`, then `diagnostics` (`label`, `notes`, `fixes`) or `tests.failures`.
    Fix the first compiler error first; errors are prioritized ahead of warnings.
 2. `build` returns built binary paths in `output` (or `executables`); pass them

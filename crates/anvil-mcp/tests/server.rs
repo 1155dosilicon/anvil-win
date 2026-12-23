@@ -1709,6 +1709,18 @@ fn rust_cargo_cached_crates_and_clippy_fix_via_mcp() {
         !err,
         "clippy with extra --all-targets must not duplicate flag: {clippy_dup}"
     );
+
+    std::fs::write(
+        proj.join("src").join("lib.rs"),
+        "pub fn double(x: i32) -> i32 {\n    return x * 2;\n}\n",
+    )
+    .unwrap();
+    let (clippy, _) = call_tool(&registry, "rust_cargo", json!({ "action": "clippy" }));
+    let text = clippy.to_string();
+    assert!(
+        text.contains("clippy::needless_return") && !text.contains("for further information"),
+        "the lint name is in `code`, its documentation link is noise: {clippy}"
+    );
 }
 
 #[test]
@@ -1997,6 +2009,74 @@ fn real_rust_cargo_honours_anvil_offline_from_env() {
         payload["stderr"].as_str().unwrap_or("").contains("offline"),
         "{payload}"
     );
+}
+
+#[test]
+fn real_rust_cargo_clean_releases_proc_macro_dlls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("pm");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join("mac").join("src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"mac\"]\n\n[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmac = { path = \"mac\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mac").join("Cargo.toml"),
+        "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mac").join("src").join("lib.rs"),
+        "use proc_macro::TokenStream;\n\n#[proc_macro_derive(Answer)]\npub fn answer(_: TokenStream) -> TokenStream {\n    \"pub const ANSWER: i32 = 42;\".parse().unwrap()\n}\n",
+    )
+    .unwrap();
+    let main = ws.join("src").join("lib.rs");
+    std::fs::write(&main, "#[derive(mac::Answer)]\npub struct S;\n").unwrap();
+    let Some(registry) = real_registry(
+        "real_rust_cargo_clean_releases_proc_macro_dlls",
+        "../rust/bin/rust-analyzer.exe",
+        &ws,
+        tmp.path().join("sandbox"),
+    ) else {
+        return;
+    };
+    let (payload, err) = call_tool(&registry, "rust_cargo", json!({ "action": "build" }));
+    assert!(!err, "{payload}");
+
+    // Expanding the derive makes rust-analyzer's proc-macro server load `mac-*.dll` from `target`.
+    let mut expanded = Value::Null;
+    for _ in 0..12 {
+        expanded = call_tool(
+            &registry,
+            "lsp_hover",
+            json!({ "file": main, "line": 1, "symbol": "Answer", "expand_macro": true }),
+        )
+        .0;
+        if expanded["macro"]["expansion"]
+            .as_str()
+            .is_some_and(|e| e.contains("ANSWER"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert!(expanded.to_string().contains("ANSWER"), "{expanded}");
+    assert!(
+        std::fs::remove_dir_all(ws.join("target")).is_err(),
+        "the proc-macro DLL should be locked at this point"
+    );
+
+    // From a member crate: the server is rooted at the Cargo workspace above it.
+    let (payload, err) = call_tool(
+        &registry,
+        "rust_cargo",
+        json!({ "action": "clean", "workspace": ws.join("mac") }),
+    );
+    assert!(!err, "{payload}");
+    assert_eq!(payload["summary"], "cargo clean succeeded", "{payload}");
+    assert!(!ws.join("target").exists(), "{payload}");
 }
 
 #[test]

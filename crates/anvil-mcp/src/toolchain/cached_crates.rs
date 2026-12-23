@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use super::report::is_false;
 
-/// Maximum cached crates returned by default (`verbose: true` returns all).
+/// Maximum cached crates returned by default (`verbose: true` returns all). An unfiltered listing
+/// over this returns only the total: an alphabetical slice answers nothing.
 const MAX_CACHED_CRATES: usize = 100;
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,18 +148,25 @@ pub fn list_cached_crates(layout: &InstallLayout, filter: Option<&str>, verbose:
 
     let total = matched.len();
     let truncated = !verbose && total > MAX_CACHED_CRATES;
-    let crates: Vec<CachedCrate> = matched
-        .into_iter()
-        .take(if verbose { usize::MAX } else { MAX_CACHED_CRATES })
-        .map(|(_, c)| c)
-        .collect();
+    let limit = match (truncated, &query) {
+        (false, _) => total,
+        (true, Some(_)) => MAX_CACHED_CRATES,
+        (true, None) => 0,
+    };
+    let crates: Vec<CachedCrate> = matched.into_iter().take(limit).map(|(_, c)| c).collect();
 
-    let summary = match (&query, total) {
+    let mut summary = match (&query, total) {
         (Some(q), 0) => format!("no cached crates matching '{q}' in {}", registry_dir.display()),
         (Some(q), n) => format!("{n} cached crate(s) matching '{q}'"),
         (None, 0) => format!("offline crate cache is empty ({})", registry_dir.display()),
         (None, n) => format!("{n} cached crate(s) in Anvil offline cache"),
     };
+    if truncated {
+        summary.push_str(match query {
+            Some(_) => " (best matches listed; narrow `package`, or `verbose: true` for all)",
+            None => " (pass `package` to search by name, or `verbose: true` for all)",
+        });
+    }
 
     CachedCratesReport {
         ok: true,
@@ -214,5 +222,24 @@ mod tests {
         let names: Vec<&str> = filtered.crates.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["serde", "serde_json", "my-serde-helper"]);
         assert_eq!(filtered.crates[2].versions, vec!["0.2.0-rc.1"]);
+
+        // Big cache: no alphabetical slice without a filter, only the total and how to search.
+        for i in 0..MAX_CACHED_CRATES {
+            std::fs::write(cache.join(format!("bulk{i}-1.0.0.crate")), b"").unwrap();
+        }
+        let big = list_cached_crates(&layout, None, false);
+        assert!(big.truncated && big.crates.is_empty(), "{big:?}");
+        assert_eq!(big.total, MAX_CACHED_CRATES + 5);
+        assert!(big.summary.contains("`package`"), "{}", big.summary);
+        let all = list_cached_crates(&layout, None, true);
+        assert!(!all.truncated);
+        assert_eq!(all.crates.len(), all.total);
+        std::fs::write(cache.join("my-bulk-1.0.0.crate"), b"").unwrap();
+        let many = list_cached_crates(&layout, Some("bulk"), false);
+        assert!(many.truncated, "{many:?}");
+        assert_eq!(
+            (many.total, many.crates.len()),
+            (MAX_CACHED_CRATES + 1, MAX_CACHED_CRATES)
+        );
     }
 }

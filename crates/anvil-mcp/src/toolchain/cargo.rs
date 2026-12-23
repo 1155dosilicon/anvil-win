@@ -120,9 +120,13 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
             args.push("fmt".into());
             false
         }
+        "clean" => {
+            args.push("clean".into());
+            false
+        }
         other => {
             return Err(format!(
-                "unsupported cargo action '{other}' (expected: check, build, test, clippy, clippy_fix, doc, fmt_check, fmt, cached_crates)"
+                "unsupported cargo action '{other}' (expected: check, build, test, clippy, clippy_fix, doc, fmt_check, fmt, clean, cached_crates)"
             ));
         }
     };
@@ -133,7 +137,7 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
     if req.release
         && matches!(
             req.action.as_str(),
-            "check" | "build" | "test" | "clippy" | "clippy_fix" | "doc"
+            "check" | "build" | "test" | "clippy" | "clippy_fix" | "doc" | "clean"
         )
         && !req.extra_args.iter().any(|a| a == "--release" || a == "-r")
     {
@@ -214,7 +218,7 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
             .map_err(|e| format!("failed to run cargo: {e}"))?;
     }
     let mut lock_notes = Vec::new();
-    if !out.success() && matches!(req.action.as_str(), "build" | "test") {
+    if !out.success() && matches!(req.action.as_str(), "build" | "test" | "clean") {
         lock_notes = retry_or_diagnose_output_lock(
             &mut out,
             &[&req.workspace],

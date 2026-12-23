@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+`cargo clean` that works after `lsp_*` calls, and less noise in ASan, clippy and crate-cache responses.
+- **MCP (`anvil-mcp`):**
+  - `rust_cargo` gains `clean`, which first stops the workspace's rust-analyzer. Its proc-macro server keeps derive DLLs (`serde_derive-*.dll`) in `target` loaded, so `cargo clean` or deleting the project failed with `Access is denied (os error 5)` until the server had been idle for 10 minutes. If another process (an editor's rust-analyzer) holds the file, the warning names it.
+  - `run_program` leaves out ASan's shadow-byte dump and legend (about half of a short report; `output_omitted` flags it, `verbose: true` restores it). They are removed before long output is cut, so the error and its stacks are no longer what gets lost. `cc_test` and `rust_cargo` test failures drop them too: the dump alone used up nearly the whole message budget.
+  - `rust_cargo(cached_crates)` without `package` on a cache of over 100 crates returns the total and how to search, instead of an alphabetical slice that stopped at `c`.
+  - Clippy diagnostics no longer carry the "for further information visit" link; the lint name is in `code`.
+
 ## 0.7.4
 Offline mode per call, failure reports that keep the actual error, and Makefiles that need Unix tools.
 - **MCP (`anvil-mcp`):**

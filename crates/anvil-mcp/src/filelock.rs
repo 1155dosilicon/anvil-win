@@ -125,7 +125,9 @@ pub fn extract_locked_paths(text: &str, bases: &[&Path]) -> Vec<PathBuf> {
         let candidate = extract_after(&lower, line, "failed to open ")
             .or_else(|| extract_after(&lower, line, "cannot open output file "))
             .or_else(|| extract_after(&lower, line, "cannot open file "))
-            .or_else(|| extract_after(&lower, line, "could not write output to "));
+            .or_else(|| extract_after(&lower, line, "could not write output to "))
+            // `cargo clean`
+            .or_else(|| extract_after(&lower, line, "failed to remove file "));
         let Some(raw) = candidate else {
             continue;
         };
@@ -194,7 +196,14 @@ mod tests {
             exe.display()
         );
         let found = extract_locked_paths(&sample, &[tmp.path()]);
-        assert_eq!(found, vec![exe]);
+        assert_eq!(found, vec![exe.clone()]);
+
+        let clean = format!(
+            "error: failed to remove file `{}`\n\nCaused by:\n  Acesso negado. (os error 5)\n",
+            found[0].display()
+        );
+        assert!(crate::diag::is_output_locked_message(&clean.to_ascii_lowercase()));
+        assert_eq!(extract_locked_paths(&clean, &[]), found);
 
         // Non-ASCII paths whose byte 2 falls mid-character must not panic.
         let utf8_exe = tmp.path().join("é.exe");

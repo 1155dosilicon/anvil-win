@@ -38,7 +38,7 @@ Otherwise report `errors[]` to the user.
 - Agents (Claude, Codex, Antigravity, Cursor, VS Code/Copilot,
   Gemini CLI, Windsurf, OpenCode, Kiro CLI/IDE) are configured by step 1 automatically (MCP
   server `anvil mcp` + skills). Through MCP, build with `rust_cargo`
-  (`check`/`build`/`test`/`clippy`/`clippy_fix`/`doc`/`fmt_check`/`fmt`/`cached_crates`) or
+  (`check`/`build`/`test`/`clippy`/`clippy_fix`/`doc`/`fmt_check`/`fmt`/`clean`/`cached_crates`) or
   `cc_build` (Clang/NASM, CMake+Ninja, or Makefile; returns `output`/`executables`),
   lint C/C++ with `cc_lint` and format with `cc_format` (`mode`: `check`/`fix`), test with `rust_cargo(test)` / `cc_test`,
   run with `run_program`, and debug crashes with `debug_run` (breakpoints support

@@ -13,7 +13,7 @@ use crate::pe::inspect_link_input;
 
 use super::CallContext;
 
-/// When a build fails with a linker output-lock error (`Permission denied` / `Access is denied`),
+/// When a build or `cargo clean` fails on a locked output (`Permission denied` / `Access is denied`),
 /// ask Windows Restart Manager who holds the file:
 /// - If a user process holds it, return clear holder notes immediately (no retry).
 /// - If no user process holds it (typical transient Windows Defender lock), sleep briefly and
@@ -64,7 +64,7 @@ where
     *out = second;
     out.elapsed = elapsed;
     if out.success() {
-        warnings.push("retried build after transient output file lock (possibly Windows Defender)".into());
+        warnings.push("retried after transient output file lock (possibly Windows Defender)".into());
     } else {
         warnings.push(anvil_env::wincheck::defender_exclusion_hint(defender_dir));
     }
