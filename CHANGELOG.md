@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.7
+Reports that no longer hide problems, and much smaller responses for template errors and long warning lists.
+- **Wrong or missing results (`anvil-mcp`, `anvil-lsp`):**
+  - `lsp_diagnostics` could answer `complete: true` with no errors while rust-analyzer was still publishing `cargo check` results (files with many warnings). It now waits until the results stop arriving.
+  - `cc_test` with `sanitizers: ["undefined"]` fails tests with undefined behaviour. UBSan only prints by default, so they counted as passed. `UBSAN_OPTIONS` in `env` still wins.
+  - CMake warnings and unused `-D` variables, and `cargo:warning` lines from build scripts, are reported when the build succeeds.
+  - Error and warning counts are real totals; they stopped at 60. `errors_omitted`, `warnings_omitted` and `warnings_by_code` describe what is not listed, and the sample covers every warning code.
+  - `rust_cargo` test keeps name, message and location with `--nocapture`, `--test-threads=1` and `#[should_panic]`; names the test that crashed the process; says "no tests ran" when the filter matches nothing; and warns when Cargo stopped before the other test programs.
+  - `cc_build` compiles `.c` files as C when mixed with C++, keeps the configured `build_type` when it is omitted, and no longer lists executables of removed targets.
+  - `cc_lint` rejects a `build_dir` without `compile_commands.json`. lld 23's locked-output message is recognised.
+- **`debug_run`:**
+  - New `state` (`breakpoint`, `crashed`, `panicked`, `exited`, ...). Stepping is no longer reported as a crash, and invalid conditions, breakpoints that never stopped the program and commands that did not run are flagged.
+  - Rust binaries stop at a panic, and `Vec`, `String` and `HashMap` show their contents. `variables` come from the first frame with user code (asserts, aborts, panics), and one large local no longer hides the others.
+  - `program_output` holds what the program printed; `transcript` holds only the output of `commands`. Without `stdin` the program reads an empty input instead of hanging. Missing DLLs are named.
+- **Smaller responses:** C++ template errors are reported once, at the line in your code, without the libc++ internals (a failed `std::sort` went from 23,400 to 1,500 characters). `lsp_diagnostics` drops duplicate hints and lists at most 40 items (600 warnings: 392,600 to 14,600). Long `run_program` output keeps both ends.
+- **CI:** release binaries have a build provenance attestation (`gh attestation verify`).
+
 ## 0.7.6
 Compiler quick fixes on the first `lsp_code_actions` call, and readable program output in `debug_run`.
 - **MCP & LSP (`anvil-mcp`, `anvil-lsp`):**
