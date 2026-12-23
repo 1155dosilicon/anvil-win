@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.10
+Renames that say what they leave behind, and shorter backtraces inside generic code.
+- **MCP (`anvil-mcp`):**
+  - `lsp_rename` lists in `warnings` the lines of the edited files where the old name remains in comments or strings. rust-analyzer and clangd do not change them, so doc examples calling a renamed function stopped compiling without notice.
+  - `debug_run` leaves type arguments out of long function names in `backtrace` and `summary` (`serde_json::ser::to_writer::<…>`). `verbose: true` returns them in full.
+
 ## 0.7.9
 Fixes from having two other AI agents use every tool and report what misled them.
 - **Wrong or missing results (`anvil-mcp`):**
