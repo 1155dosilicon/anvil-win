@@ -22,6 +22,10 @@ const MAX_VARIABLE_LINES: usize = 60;
 pub const LLDB_FRAME_MARKER: &str = "anvil-frame ";
 /// Printed by the same script before the indexes of the frames that belong to the runtime.
 pub const LLDB_RUNTIME_MARKER: &str = "anvil-runtime ";
+/// `anvil-file 3|C:\p\src\main.rs`: full path of a frame's source (LLDB prints only the name).
+pub const LLDB_FILE_MARKER: &str = "anvil-file ";
+/// `anvil-bp 1|12|C:\p\src\main.rs`: one place a breakpoint resolved to.
+pub const LLDB_BREAKPOINT_MARKER: &str = "anvil-bp ";
 
 /// Push a diagnostic while deduplicating and ensuring errors are never dropped
 /// just because `MAX_DIAGNOSTICS` was already filled by warnings.
@@ -516,6 +520,24 @@ fn native_linker_note(note: &str) -> String {
     }
 }
 
+/// Clang's message for a C++23 library name when compiling for an older standard.
+fn needs_cpp23(message: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "print",
+        "println",
+        "expected",
+        "unexpected",
+        "mdspan",
+        "to_underlying",
+        "byteswap",
+    ];
+    message
+        .strip_prefix("no member named '")
+        .or_else(|| message.strip_prefix("no template named '"))
+        .and_then(|m| m.split_once("' in namespace 'std'"))
+        .is_some_and(|(name, _)| NAMES.contains(&name))
+}
+
 /// Parse Clang, clang-tidy, lld, the Clang driver and CMake messages. Notes and
 /// fix-its are attached to the diagnostic they belong to; duplicates (the same
 /// header warning in several translation units) are dropped.
@@ -639,7 +661,21 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
         if is_analyzer(d) {
             trim_analyzer_notes(&mut d.notes);
         }
+        if needs_cpp23(&d.message) {
+            // Clang offers `printf` for `println`.
+            d.fixes.clear();
+            d.push_note("note: needs C++23: pass `-std=c++23` in `extra_args` (CMake: CMAKE_CXX_STANDARD 23) and include its header".into());
+        }
         if d.code.as_deref() == Some("linker") {
+            // `referenced by C:\\p\\main.c:2`, known when the object has debug info.
+            let used_at = d.notes.iter().find_map(|n| {
+                let (file, line) = n.strip_prefix("referenced by ")?.rsplit_once(':')?;
+                Some((file.to_string(), line.parse().ok()?))
+            });
+            if let (None, Some((file, line))) = (&d.file, used_at) {
+                d.file = Some(file);
+                d.line = Some(line);
+            }
             let mut combined = d.message.clone();
             for n in &d.notes {
                 combined.push('\n');
@@ -1297,6 +1333,14 @@ pub fn parse_libtest(stdout: &str, stderr: &str) -> Option<TestSummary> {
                 apply_panic(&mut failure, body);
             }
         }
+        // rustdoc compiles a doctest as a file of its own: the panic's line is not one of the source.
+        if let Some((_, line)) = name.rsplit_once(" (line ").filter(|_| name.contains(" - ")) {
+            if let Some(line) = line.split(')').next().and_then(|n| n.parse().ok()) {
+                if failure.line.is_some() {
+                    (failure.line, failure.col) = (Some(line), None);
+                }
+            }
+        }
         summary.failures.push(failure);
     }
     // `--test-threads=1` runs tests on the main thread, in order: match panics to failures only when
@@ -1634,6 +1678,9 @@ pub struct LldbOutcome {
     /// Index in `variables` where each local starts.
     #[serde(skip)]
     pub variable_starts: Vec<usize>,
+    /// `(breakpoint number, line, file)` of every place the breakpoints resolved to before the run.
+    #[serde(skip)]
+    pub breakpoint_locations: Vec<(u32, u32, String)>,
     /// Breakpoint conditions LLDB could not evaluate: it stops there as if there were none.
     #[serde(skip)]
     pub bad_conditions: Vec<String>,
@@ -1707,6 +1754,22 @@ impl LldbOutcome {
         }
         self.variables = kept;
         self.variables_omitted = Some(omitted);
+    }
+
+    /// One entry per local: LLDB prints a line for every field or element.
+    pub fn join_variables(&mut self) {
+        let mut joined: Vec<String> = Vec::new();
+        for line in self.variables.drain(..) {
+            match joined.last_mut() {
+                Some(last) if !starts_local(&line) => {
+                    let sep = if last.ends_with('{') || line == "}" { " " } else { ", " };
+                    last.push_str(sep);
+                    last.push_str(&line);
+                }
+                _ => joined.push(line),
+            }
+        }
+        self.variables = joined;
     }
 }
 
@@ -1834,6 +1897,20 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
             if let Some(list) = t.strip_prefix(LLDB_RUNTIME_MARKER.trim_end()) {
                 out.runtime_frames = list.split(',').filter_map(|n| n.trim().parse().ok()).collect();
             }
+            if let Some((index, path)) = t.strip_prefix(LLDB_FILE_MARKER).and_then(|r| r.split_once('|')) {
+                let frame = frames.iter_mut().find(|f| index.parse() == Ok(f.index));
+                if let Some(frame) = frame.filter(|f| f.file.is_some()) {
+                    frame.file = Some(native_path(path));
+                }
+            }
+            if let Some(rest) = t.strip_prefix(LLDB_BREAKPOINT_MARKER) {
+                let mut parts = rest.splitn(3, '|');
+                let mut number = || parts.next().and_then(|n| n.parse().ok());
+                if let (Some(id), Some(line)) = (number(), number()) {
+                    let file = native_path(parts.next().unwrap_or_default());
+                    out.breakpoint_locations.push((id, line, file));
+                }
+            }
             if let Some(n) = t.strip_prefix(LLDB_FRAME_MARKER).and_then(|n| n.parse().ok()) {
                 out.variables_frame = Some(n).filter(|n| *n > 0);
             }
@@ -1921,6 +1998,11 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
     out
 }
 
+/// A line of `frame variable` that begins a local, e.g. `(int) x = 1`; its fields have no type.
+fn starts_local(line: &str) -> bool {
+    line.starts_with('(')
+}
+
 /// Leading breakpoint number of `"3: ..."`, `"3.1 ..."` or `"3"`.
 fn lldb_bp_number(s: &str) -> Option<u32> {
     let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -1958,6 +2040,49 @@ mod tests {
         assert!(d.notes[0].ends_with("comp.h:42"), "{d:?}");
         assert!(!d.notes.iter().any(|n| n.contains("sort.h")), "{d:?}");
         assert_eq!(diags[1].line, Some(9));
+    }
+
+    #[test]
+    fn doctest_failures_point_to_the_source_line() {
+        let name = "core\\src\\lib.rs - add (line 11)";
+        let stdout = format!(
+            concat!(
+                "test {n} ... FAILED\n\nfailures:\n\n---- {n} stdout ----\n",
+                "thread 'main' (1) panicked at core\\src\\lib.rs:6:1:\nboom\n\nfailures:\n    {n}\n\n",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            ),
+            n = name
+        );
+        let f = &parse_libtest(&stdout, "").unwrap().failures[0];
+        assert_eq!((f.line, f.col, f.message.trim()), (Some(11), None, "boom"));
+    }
+
+    #[test]
+    fn cpp23_names_and_undefined_symbols_say_where_to_look() {
+        let raw = concat!(
+            "C:\\p\\a.cpp:3:18: error: no member named 'println' in namespace 'std'; did you mean 'printf'?\n",
+            "C:\\p\\a.cpp:4:18: error: no member named 'printlm' in namespace 'std'\n",
+            "ld.lld: error: undefined symbol: gone\n>>> referenced by C:/p/link.c:2\n>>>               C:/t/link.o:(main)\n",
+        );
+        let d = parse_clang_diagnostics(raw);
+        assert!(d[0].notes.iter().any(|n| n.contains("-std=c++23")), "{d:?}");
+        assert!(d[1].notes.is_empty(), "{d:?}");
+        assert_eq!((d[2].file.as_deref(), d[2].line), (Some("C:\\p\\link.c"), Some(2)));
+    }
+
+    #[test]
+    fn lldb_script_output_completes_frames_and_breakpoints() {
+        let mut o = parse_lldb(concat!(
+            "(lldb) script _=[print()]\nanvil-bp 1|12|C:\\p\\src\\main.rs\n(lldb) run\nProcess 1 launched: 'a.exe'\n",
+            "(lldb) thread backtrace\n* thread #1, stop reason = breakpoint 1.1\n",
+            "  * frame #0: 0x01 a.exe`main at main.rs:12:3\n",
+            "(lldb) script import os\nanvil-runtime \nanvil-file 0|C:/p/src/main.rs\n",
+            "(lldb) frame variable\n(Vec) v = size=2 {\n  [0] = 1\n  [1] = 2\n}\n(int) i = 3\n",
+        ));
+        assert_eq!(o.breakpoint_locations, [(1, 12, "C:\\p\\src\\main.rs".to_string())]);
+        assert_eq!(o.backtrace[0].file.as_deref(), Some("C:\\p\\src\\main.rs"));
+        o.join_variables();
+        assert_eq!(o.variables, ["(Vec) v = size=2 { [0] = 1, [1] = 2 }", "(int) i = 3"]);
     }
 
     #[test]

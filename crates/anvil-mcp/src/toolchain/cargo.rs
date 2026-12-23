@@ -214,6 +214,20 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         }
     }
 
+    if !req.extra_args.iter().any(|a| a.starts_with("--manifest-path")) && !req.workspace.join("Cargo.toml").is_file() {
+        if let Some(dir) = req
+            .workspace
+            .ancestors()
+            .skip(1)
+            .find(|d| d.join("Cargo.toml").is_file())
+        {
+            warnings.push(format!(
+                "no Cargo.toml in `workspace`: cargo used {}",
+                dir.join("Cargo.toml").display()
+            ));
+        }
+    }
+
     let make_cmd = |offline: bool| {
         let mut cmd = Command::new(&cargo.path);
         cmd.args(&args).current_dir(&req.workspace);

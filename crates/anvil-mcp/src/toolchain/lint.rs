@@ -1,5 +1,6 @@
 //! `cc_lint` and `cc_format`: clang-tidy and clang-format runs.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -78,8 +79,11 @@ pub fn run_cc_lint_format(
                 // Without a `.clang-tidy`, clang-tidy enables only `clang-diagnostic-*`
                 // and stops with "no checks enabled".
                 args.push(format!("--checks={DEFAULT_TIDY_CHECKS}"));
-                warnings
-                    .push("no .clang-tidy found: used Anvil's default checks (add .clang-tidy to customize)".into());
+                if ctx.verbose {
+                    warnings.push(
+                        "no .clang-tidy found: used Anvil's default checks (add .clang-tidy to customize)".into(),
+                    );
+                }
             }
             args.push("--quiet".into());
             if mode == "fix" {
@@ -90,6 +94,8 @@ pub fn run_cc_lint_format(
     }
     args.extend(req.files.iter().cloned());
 
+    let read_all = || -> Vec<Option<Vec<u8>>> { abs_files.iter().map(|f| std::fs::read(f).ok()).collect() };
+    let before = (tool_name == "clang-format" && req.mode == "fix").then(read_all);
     let mut cmd = Command::new(&bin.path);
     cmd.args(&args).current_dir(&req.workspace);
     if bin.source == ToolchainSource::Anvil {
@@ -112,9 +118,24 @@ pub fn run_cc_lint_format(
     }
     parts.warnings = warnings;
     parts.command = full_command(&bin.path, &args);
+    let unformatted: Option<BTreeSet<Option<String>>> = diagnostics
+        .iter()
+        .filter(|d| d.level == "error")
+        .map(|d| (d.code.as_deref() == Some(FORMAT_VIOLATION)).then(|| d.file.clone()))
+        .collect();
     parts.diagnostics = diagnostics;
-    Ok(finish_report(ctx, parts))
+    let total = abs_files.len();
+    let mut report = finish_report(ctx, parts);
+    if let Some(before) = before.filter(|_| report.ok) {
+        let changed = before.iter().zip(read_all()).filter(|(old, new)| *old != new).count();
+        report.summary = format!("{tool_name} fix: {changed} of {total} file(s) changed");
+    } else if let Some(files) = unformatted.filter(|f| !report.ok && !f.is_empty()) {
+        report.summary = format!("{tool_name} check: {} of {total} file(s) need formatting", files.len());
+    }
+    Ok(report)
 }
+
+const FORMAT_VIOLATION: &str = "-Wclang-format-violations";
 
 /// Checks run when the project has no `.clang-tidy`: compiler warnings, the static
 /// analyzer and the bug-prone/performance/portability groups, minus checks that flag

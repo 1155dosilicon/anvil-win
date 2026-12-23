@@ -117,7 +117,11 @@ fn describe_action(index: usize, a: &Value) -> CodeActionItem {
     CodeActionItem {
         index,
         title: action_title(a).to_string(),
-        kind: a.get("kind").and_then(Value::as_str).map(str::to_string),
+        kind: a
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string),
         preferred: a.get("isPreferred").and_then(Value::as_bool).unwrap_or(false),
         fixes: a
             .get("diagnostics")

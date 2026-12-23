@@ -108,6 +108,14 @@ fn drop_own_unused_variables(diagnostics: &mut Vec<CompilerDiagnostic>, extra_ar
     });
 }
 
+/// Points to `rust_cargo` when a C/C++ tool is called on a Cargo project.
+pub(super) fn cargo_project_hint(workspace: &Path) -> Option<&'static str> {
+    workspace
+        .join("Cargo.toml")
+        .is_file()
+        .then_some(" (this is a Cargo project: use rust_cargo)")
+}
+
 pub(super) fn effective_build_dir(req: &CcBuildRequest, sanitizers: &[String]) -> PathBuf {
     let dir_name = if !req.build_dir_explicit && !sanitizers.is_empty() && req.build_dir == "build" {
         "build-san"
@@ -145,8 +153,9 @@ pub fn run_cc_build(
             return run_make_build(layout, req, ctx);
         }
         return Err(format!(
-            "no CMakeLists.txt or Makefile in {} (pass `files` to compile C/C++/NASM source files directly)",
-            req.workspace.display()
+            "no CMakeLists.txt or Makefile in {}{}",
+            req.workspace.display(),
+            cargo_project_hint(&req.workspace).unwrap_or(" (pass `files` to compile C/C++/NASM source files directly)")
         ));
     }
 

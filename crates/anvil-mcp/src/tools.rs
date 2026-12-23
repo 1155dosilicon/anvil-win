@@ -8,7 +8,12 @@ use std::time::Duration;
 use anvil_agents::skills as agent_skills;
 use anvil_core::{EnvMode, InstallLayout};
 use anvil_env::doctor::{run_doctor, DoctorOptions};
-use anvil_lsp::{attach_location_snippets, resolve_symbol_column, CallDirection, LanguageKind, LspPool};
+use anvil_lsp::{
+    attach_location_snippets, is_code_position, read_line_snippet, resolve_symbol_column, CallDirection, LanguageKind,
+    LspPool,
+};
+
+use crate::diag::is_toolchain_header;
 use serde_json::{json, Value};
 
 use crate::toolchain::{
@@ -22,6 +27,7 @@ const MAX_REFS: usize = 100;
 const MAX_LSP_ERRORS: usize = 40;
 const MAX_LSP_WARNINGS: usize = 20;
 /// Warnings shown of one code when there are more than [`MAX_LSP_WARNINGS`].
+const MAX_INTERNAL_NOTES: usize = 2;
 const LSP_EXAMPLES_PER_CODE: usize = 5;
 /// Diagnostics per file with `verbose: true`.
 const MAX_VERBOSE_LSP_DIAGNOSTICS: usize = 200;
@@ -110,9 +116,8 @@ impl ToolCallOutcome {
 
     pub(crate) fn err(message: impl Into<String>) -> Self {
         let message = message.into();
-        // `summary` mirrors `error` so agents reading only `summary` (as on report payloads) still see the reason.
         Self {
-            payload: json!({ "ok": false, "summary": message, "error": message }),
+            payload: json!({ "ok": false, "error": message }),
             is_error: true,
         }
     }
@@ -200,7 +205,31 @@ impl LspListing {
 /// separate `hint` pointing back to it, and the parent already lists them in `related`.
 /// A long list keeps its errors and a few examples of every other code.
 fn compact_lsp_diagnostics(mut items: Vec<anvil_lsp::DiagnosticItem>, verbose: bool) -> LspListing {
-    items.retain(|d| !(d.severity == "hint" && d.related.iter().any(|r| r.ends_with(": original diagnostic"))));
+    // Both point at the diagnostic they repeat; the second one comes from errors inside a macro call.
+    let points_back = |r: &String| r.ends_with(": original diagnostic") || r.ends_with(": Exact error occurred here");
+    items.retain(|d| !(d.severity == "hint" && d.related.iter().any(points_back)));
+    for d in &mut items {
+        // Where in `std`'s own macros (`println!`) the error passed through.
+        d.related.retain(|r| {
+            let in_std = r.replace('\\', "/").contains("/rustlib/src/rust/library/");
+            !(in_std
+                && (r.ends_with(": Actual error occurred here")
+                    || r.ends_with(": Error originated from macro call here")))
+        });
+        if !verbose {
+            // clangd lists every overload it tried inside libc++.
+            let mut internal = 0;
+            d.related.retain(|r| {
+                internal += usize::from(is_toolchain_header(r));
+                !is_toolchain_header(r) || internal <= MAX_INTERNAL_NOTES
+            });
+            if internal > MAX_INTERNAL_NOTES {
+                let omitted = internal - MAX_INTERNAL_NOTES;
+                d.related
+                    .push(format!("({omitted} notes about toolchain internals omitted)"));
+            }
+        }
+    }
     let total = items.len();
     let mut warnings_by_code = BTreeMap::new();
     for d in items.iter().filter(|d| d.severity == "warning") {
@@ -671,11 +700,11 @@ impl ToolRegistry {
             "run_program" => self.call_run_program(args, ctx),
             "debug_run" => self.call_debug_run(args, ctx),
             "lsp_diagnostics" => self.call_lsp_diagnostics(args, ctx),
-            "lsp_hover" => self.call_lsp_hover(args, ctx),
-            "lsp_definition" => self.call_lsp_definition(args, ctx),
-            "lsp_implementation" => self.call_lsp_implementation(args, ctx),
-            "lsp_type_definition" => self.call_lsp_type_definition(args, ctx),
-            "lsp_references" => self.call_lsp_references(args, ctx),
+            "lsp_hover" => self.explain_empty(args, self.call_lsp_hover(args, ctx)),
+            "lsp_definition" => self.explain_empty(args, self.call_lsp_definition(args, ctx)),
+            "lsp_implementation" => self.explain_empty(args, self.call_lsp_implementation(args, ctx)),
+            "lsp_type_definition" => self.explain_empty(args, self.call_lsp_type_definition(args, ctx)),
+            "lsp_references" => self.explain_empty(args, self.call_lsp_references(args, ctx)),
             "lsp_call_hierarchy" => self.call_lsp_call_hierarchy(args, ctx),
             "lsp_symbols" => self.call_lsp_symbols(args, ctx),
             "lsp_rename" => self.call_lsp_rename(args, ctx),
@@ -1204,6 +1233,24 @@ impl ToolRegistry {
         Ok((path, line, col))
     }
 
+    /// `symbol` falls back to comments and strings (doc links such as [`Foo`] do resolve there):
+    /// when nothing came back, say that this is why.
+    fn explain_empty(&self, args: &Value, mut outcome: ToolCallOutcome) -> ToolCallOutcome {
+        let p = &outcome.payload;
+        let empty = p["count"] == 0 || p["total"] == 0 || p.get("hover").is_some_and(Value::is_null);
+        if !empty || !p["note"].is_null() {
+            return outcome;
+        }
+        if let (Some(symbol), Ok((path, line, col))) = (str_arg(args, "symbol"), self.resolve_position(args)) {
+            if !is_code_position(&path, line, col) {
+                outcome.payload["note"] = json!(format!(
+                    "on line {line} `{symbol}` only appears in a comment or string; use a line where it is code"
+                ));
+            }
+        }
+        outcome
+    }
+
     fn call_lsp_diagnostics(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
         let wait = clamped_arg(args, "wait_ms").map(Duration::from_millis);
         let raw_files = match string_list_lenient(args, "files") {
@@ -1268,6 +1315,10 @@ impl ToolRegistry {
                             }
                         }
                         let listing = compact_lsp_diagnostics(res.items, ctx.verbose);
+                        if res.complete && listing.count() == 0 {
+                            per_file.push(json!({ "file": path, "count": 0 }));
+                            continue;
+                        }
                         let mut entry = json!({
                             "file": path,
                             "complete": res.complete,
@@ -1381,7 +1432,11 @@ impl ToolRegistry {
             };
         }
         match self.lsp.hover_with_cancel(&path, line, col, Some(&ctx.cancel)) {
-            Ok(hover) => {
+            Ok(mut hover) => {
+                if let Some(h) = &mut hover {
+                    // Where the hovered token starts: the position is already in the answer.
+                    (h.line, h.col) = (None, None);
+                }
                 let empty = hover.is_none();
                 let payload = json!({ "ok": true, "file": path, "line": line, "col": col, "hover": hover });
                 ToolCallOutcome::ok(self.annotate_busy(payload, self.busy_for_single_file(&path, empty), empty))
@@ -1504,6 +1559,15 @@ impl ToolRegistry {
                 payload["ok"] = json!(true);
                 payload["line"] = json!(line);
                 payload["col"] = json!(col);
+                // An empty list says "asked, and there are none".
+                for (key, other) in [
+                    ("incoming", CallDirection::Outgoing),
+                    ("outgoing", CallDirection::Incoming),
+                ] {
+                    if direction != other && payload[key].is_null() {
+                        payload[key] = json!([]);
+                    }
+                }
                 if external_omitted > 0 {
                     payload["note"] = json!(format!(
                         "{external_omitted} external call(s) (stdlib/deps) omitted; pass include_external: true to list them"
@@ -1531,7 +1595,10 @@ impl ToolRegistry {
         if let Some(file) = str_arg(args, "file") {
             let path = self.absolute(file);
             return match self.lsp.document_symbols_with_cancel(&path, Some(&ctx.cancel)) {
-                Ok(symbols) => {
+                Ok(mut symbols) => {
+                    for s in &mut symbols {
+                        s.file = s.file.take().filter(|f| *f != path);
+                    }
                     let empty = symbols.is_empty();
                     let payload = json!({
                         "ok": true,
@@ -1610,6 +1677,11 @@ impl ToolRegistry {
             Ok(mut outcome) => {
                 if outcome.applied && !ctx.verbose {
                     outcome.edits.clear();
+                }
+                if !outcome.applied {
+                    for e in &mut outcome.edits {
+                        e.snippet = read_line_snippet(&e.file, e.line);
+                    }
                 }
                 let files = outcome.changes.len();
                 let mut payload = serde_json::to_value(&outcome).expect("rename outcome serializes");
@@ -1695,9 +1767,6 @@ impl ToolRegistry {
                         "count": actions.len(),
                         "actions": actions
                     });
-                    if !empty {
-                        payload["hint"] = json!("call again with `apply: <index>` to apply one");
-                    }
                     if !complete {
                         payload["complete"] = json!(false);
                         payload["hint"] =
@@ -1957,7 +2026,13 @@ fn check_param_value(tool: &str, key: &str, schema: &Value, v: &Value) -> Result
             let allow_custom_guide = tool == "guide_read" && key == "name";
             if !allowed.is_empty() && !allow_custom_guide && !ENUM_WITH_ALIASES.contains(&key) && !allowed.contains(&s)
             {
-                return mismatch(&format!("one of {}", allowed.join(", ")));
+                let run = tool == "rust_cargo" && s == "run";
+                let hint = if run {
+                    " (to run a program: `build`, then run_program with its `output`)"
+                } else {
+                    ""
+                };
+                return mismatch(&format!("one of {}{hint}", allowed.join(", ")));
             }
         }
         Some("boolean") if !v.is_boolean() => return mismatch("a boolean (true or false)"),
@@ -2155,6 +2230,17 @@ mod tests {
         assert_eq!((list.count(), list.omitted), (602, 595));
         assert_eq!(list.warnings_by_code["unused_variables"], 600);
 
+        let mut in_macro = item(700, "error", "E0382");
+        in_macro.related = vec![
+            r"C:\r\lib\rustlib\src\rust\library\std\src\macros.rs:148:28: Actual error occurred here".into(),
+            r"C:\p\main.rs:700:43: value moved here".into(),
+        ];
+        let mut repeated = item(700, "hint", "E0382");
+        repeated.related = vec![r"C:\p\main.rs:700:57: Exact error occurred here".into()];
+        let one = compact_lsp_diagnostics(vec![in_macro, repeated], false);
+        assert_eq!((one.shown.len(), one.omitted), (1, 0));
+        assert_eq!(one.shown[0].related, [r"C:\p\main.rs:700:43: value moved here"]);
+
         let all = compact_lsp_diagnostics(items.clone(), true);
         assert_eq!((all.shown.len(), all.shown[0].line), (MAX_VERBOSE_LSP_DIAGNOSTICS, 601));
         let few = compact_lsp_diagnostics(items.split_off(582), false);
@@ -2255,10 +2341,7 @@ mod tests {
         let sym = registry.call_tool("lsp_symbols", &json!({}));
         assert!(sym.is_error);
         assert!(sym.payload["error"].as_str().unwrap().contains("file"));
-        assert_eq!(
-            sym.payload["summary"], sym.payload["error"],
-            "error payloads mirror `error` into `summary`"
-        );
+        assert!(sym.payload.get("summary").is_none(), "the message is not sent twice");
 
         // cc_lint/cc_format with neither `files` nor `file` return a clear usage error.
         for name in ["cc_lint", "cc_format"] {

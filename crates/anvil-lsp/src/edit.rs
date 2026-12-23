@@ -32,6 +32,9 @@ pub struct EditItem {
     pub end_line: u32,
     pub end_col: u32,
     pub new_text: String,
+    /// The line before the edit (previews only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 
 /// Per-file result of applying (or planning) a workspace edit.
@@ -221,6 +224,7 @@ pub fn edit_items(changes: &[Change]) -> Vec<EditItem> {
                     end_line: e.end_line.saturating_add(1),
                     end_col: e.end_char.saturating_add(1),
                     new_text: e.new_text.clone(),
+                    snippet: None,
                 });
             }
         }

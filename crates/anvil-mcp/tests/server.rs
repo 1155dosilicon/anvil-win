@@ -533,7 +533,8 @@ fn rust_cargo_reports_anvil_toolchain_without_path_warning() {
     let (payload, is_error) = parse_tool_payload(&res[0]);
     assert!(!is_error, "{payload}");
     assert_eq!(payload["ok"], true);
-    assert_eq!(payload["toolchain"], "anvil", "{payload}");
+    // Only a tool taken from the PATH is worth a field.
+    assert!(payload.get("toolchain").is_none(), "{payload}");
     assert!(payload.get("warnings").is_none(), "no Anvil warnings: {payload}");
     assert!(
         payload.get("command").is_none(),
@@ -1245,7 +1246,7 @@ fn real_cc_build_test_run_and_debug_loop() {
     assert!(top["function"].as_str().unwrap().starts_with("deref"), "{p}");
     assert_eq!(
         (top["file"].as_str(), top["line"].as_u64()),
-        (Some("crash.cpp"), Some(1)),
+        (Some(ws.join("src\\crash.cpp").to_str().unwrap()), Some(1)),
         "{p}"
     );
     // Relative path breakpoint (`src/crash.cpp:2`) + custom command keeps transcript.
@@ -1630,7 +1631,7 @@ fn real_nasm_sanitizers_env_debug_and_lsp_upgrades() {
     assert!(err, "{partial}");
     assert_eq!(partial["ok"], false, "{partial}");
     assert_eq!(partial["files"].as_array().unwrap().len(), 2, "{partial}");
-    assert_eq!(partial["files"][0]["error_count"], 0, "{partial}");
+    assert_eq!(partial["files"][0]["count"], 0, "{partial}");
     assert!(partial["files"][1]["error"].is_string(), "{partial}");
 
     registry.shutdown();

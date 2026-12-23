@@ -1,6 +1,6 @@
 //! `debug_run`: LLDB batch sessions (breakpoints with conditions and ignore counts, crash backtraces).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -10,10 +10,13 @@ use anvil_env::dispatch::ToolEnv;
 use anvil_env::process::repair_console_mojibake;
 use serde::Serialize;
 
-use crate::diag::{describe_stop_reason, parse_lldb, strip_ansi, LldbOutcome, LLDB_FRAME_MARKER, LLDB_RUNTIME_MARKER};
+use crate::diag::{
+    describe_stop_reason, parse_lldb, strip_ansi, LldbOutcome, LLDB_BREAKPOINT_MARKER, LLDB_FILE_MARKER,
+    LLDB_FRAME_MARKER, LLDB_RUNTIME_MARKER,
+};
 
 use super::program::{missing_dll_message, resolve_program};
-use super::report::{clean_text, is_false, truncate_middle, truncate_tail, VERBOSE_OUTPUT_CHARS};
+use super::report::{clean_text, is_false, truncate_middle, truncate_tail, SLOW_RUN, VERBOSE_OUTPUT_CHARS};
 use super::{path_fallback_warning, require_tool, CallContext, ToolchainSource};
 
 /// LLDB transcript kept by default.
@@ -31,17 +34,57 @@ fn frame_script(toolchains: &Path, select: bool) -> String {
     let toolchains = toolchains.replace('\'', "\\'");
     let find = format!(
         "import os, itertools; \
-         fs=[(x.idx, (x.line_entry.file.fullpath or '').replace(chr(92), '/').lower()) for x in itertools.islice(lldb.thread, {SCRIPT_FRAMES})]; \
-         rt=[i for i, p in fs if p.startswith(('/rustc/', '/home/runner/work/llvm-mingw/', '{toolchains}/')) or '/rustlib/src/rust/' in p]; \
-         print('{LLDB_RUNTIME_MARKER}' + ','.join(map(str, rt)))"
+         fs=[(x.idx, (x.line_entry.file.fullpath or '').replace(chr(92), '/').lower(), x.line_entry.file.fullpath) for x in itertools.islice(lldb.thread, {SCRIPT_FRAMES})]; \
+         rt=[i for i, p, o in fs if p.startswith(('/rustc/', '/home/runner/work/llvm-mingw/', '{toolchains}/')) or '/rustlib/src/rust/' in p]; \
+         print('{LLDB_RUNTIME_MARKER}' + ','.join(map(str, rt))); \
+         _=[print('{LLDB_FILE_MARKER}%d|%s' % (i, o)) for i, p, o in fs if o and i not in rt]"
     );
     if !select {
         return find;
     }
     format!(
-        "{find}; u=next((i for i, p in fs if i not in rt and os.path.isfile(p)), 0); \
+        "{find}; u=next((i for i, p, o in fs if i not in rt and os.path.isfile(p)), 0); \
          print('{LLDB_FRAME_MARKER}%d' % u); u and lldb.thread.SetSelectedFrame(u)"
     )
+}
+
+/// LLDB `script` that lists where each breakpoint resolved (`anvil-bp 1|12|C:\p\src\main.rs`).
+fn breakpoint_script() -> String {
+    format!(
+        "_=[print('{LLDB_BREAKPOINT_MARKER}%d|%d|%s' % (b.GetID(), e.line, e.file.fullpath)) \
+         for b in lldb.target.breakpoint_iter() for l in b for e in [l.GetAddress().line_entry] if e.file.fullpath]"
+    )
+}
+
+/// LLDB takes the next line with code when the requested one has none, and a bare file name matches
+/// every file of that name, dependencies included: say so instead of stopping somewhere else.
+fn breakpoint_notes(specs: &[String], locations: &[(u32, u32, String)]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (id, spec) in (1..).zip(specs) {
+        let Some((file, line, _)) = split_file_line_and_rest(spec.trim()) else {
+            continue;
+        };
+        let found: BTreeSet<(&str, u32)> = locations
+            .iter()
+            .filter(|(n, ..)| *n == id)
+            .map(|(_, l, f)| (f.as_str(), *l))
+            .collect();
+        let files: BTreeSet<&str> = found.iter().map(|(f, _)| *f).collect();
+        if files.len() > 1 {
+            let shown: Vec<&str> = files.iter().take(3).copied().collect();
+            notes.push(format!(
+                "`{file}:{line}` matches {} files, pass more of the path: {}{}",
+                files.len(),
+                shown.join(", "),
+                if files.len() > 3 { ", ..." } else { "" }
+            ));
+        } else if let Some((path, moved)) = found.first().filter(|_| found.iter().all(|(_, l)| *l != line)) {
+            notes.push(format!(
+                "breakpoint `{file}:{line}` moved to {path}:{moved}, the next line with code"
+            ));
+        }
+    }
+    notes
 }
 
 pub struct DebugRequest {
@@ -72,7 +115,8 @@ pub struct DebugReport {
     pub timed_out: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub cancelled: bool,
-    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     /// What the program printed before it crashed, panicked or exited.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub program_output: String,
@@ -325,6 +369,9 @@ fn lldb_args(req: &DebugRequest, program: &Path, setup: &DebugSetup) -> Vec<Stri
     if setup.break_on_panic {
         one("-o", "breakpoint set --name rust_panic".into());
     }
+    if setup.frame_script.is_some() && !req.breakpoints.is_empty() {
+        one("-o", format!("script {}", breakpoint_script()));
+    }
     one("-o", "run".into());
     let inspect = |user_frame: bool| {
         let mut cmds = vec!["thread backtrace".to_string()];
@@ -393,7 +440,10 @@ fn stop_location(o: &LldbOutcome) -> String {
         .or_else(|| o.backtrace.iter().find(|f| f.file.is_some()))
         .or(o.backtrace.first())
         .map(|f| match (&f.file, f.line) {
-            (Some(file), Some(line)) => format!(" in {} ({file}:{line})", f.function),
+            (Some(file), Some(line)) => {
+                let name = file.rsplit(['\\', '/']).next().unwrap_or(file);
+                format!(" in {} ({name}:{line})", f.function)
+            }
             _ => format!(" in {}", f.function),
         })
         .unwrap_or_default()
@@ -447,9 +497,15 @@ fn debug_summary(o: &LldbOutcome, state: DebugState, has_breakpoints: bool, outp
             format!("crashed: {what}{reason}{at}{heap}")
         }
         DebugState::Exited => {
-            // Only when some breakpoint did resolve: the others are listed as unresolved.
-            if has_breakpoints && o.unresolved_breakpoints.is_empty() {
-                notes.push("no breakpoint stopped it: line not reached, or `if`/`ignore` never met".into());
+            if has_breakpoints {
+                let which = if o.unresolved_breakpoints.is_empty() {
+                    "no breakpoint"
+                } else {
+                    "the other breakpoint(s) never"
+                };
+                notes.push(format!(
+                    "{which} stopped it: line not reached, or `if`/`ignore` never met"
+                ));
             }
             match o.exit_status {
                 Some(code) => format!("program exited with status {code} (no crash)"),
@@ -601,10 +657,20 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
         outcome.drop_runtime_frames(state != DebugState::Panicked);
         outcome.shorten_backtrace();
         outcome.shorten_variables();
+        outcome.join_variables();
     }
     let printed = format!("{}\n{}", program_output(&stdout), program_stderr.trim_end());
     let printed = printed.trim_matches('\n');
-    let mut summary = debug_summary(&outcome, state, !req.breakpoints.is_empty(), printed, req.timeout);
+    let resolved = req
+        .breakpoints
+        .len()
+        .saturating_sub(outcome.unresolved_breakpoints.len());
+    let mut summary = debug_summary(&outcome, state, resolved > 0, printed, req.timeout);
+    if state == DebugState::Panicked {
+        // Anvil's own breakpoint, whose number means nothing to the caller.
+        outcome.stop_reason = Some("Rust panic".into());
+    }
+    warnings.extend(breakpoint_notes(&req.breakpoints, &outcome.breakpoint_locations));
     if state == DebugState::NotLaunched && raw_transcript.to_ascii_lowercase().contains("0xc0000135") {
         if let Some(what) = missing_dll_message(layout, &program, &req.cwd, true) {
             summary = format!("program could not start: DLL not found: {what}");
@@ -672,7 +738,7 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
         warnings,
         timed_out: out.timed_out(),
         cancelled: out.cancelled,
-        duration_ms: out.elapsed.as_millis() as u64,
+        duration_ms: (ctx.verbose || out.elapsed >= SLOW_RUN).then_some(out.elapsed.as_millis() as u64),
         program_output,
         transcript,
         truncated,
@@ -695,6 +761,29 @@ mod tests {
         let state = debug_state(&o, false, false, false);
         let s = debug_summary(&o, state, has_breakpoints, "", Duration::from_secs(1));
         (state, s)
+    }
+
+    #[test]
+    fn breakpoints_that_land_elsewhere_are_explained() {
+        let specs = ["src/a.c:4 if x == 1", "lib.rs:8", "main", "a.c:9"].map(String::from);
+        let at = |id, line, file: &str| (id, line, file.to_string());
+        let notes = breakpoint_notes(
+            &specs,
+            &[
+                at(1, 5, "C:\\p\\src\\a.c"),
+                at(2, 8, "C:\\p\\lib.rs"),
+                at(2, 419, "C:\\dep\\lib.rs"),
+                at(3, 2, "C:\\p\\src\\a.c"),
+                at(4, 9, "C:\\p\\src\\a.c"),
+                at(4, 11, "C:\\p\\src\\a.c"),
+            ],
+        );
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("`src/a.c:4` moved to C:\\p\\src\\a.c:5"), "{notes:?}");
+        assert!(
+            notes[1].contains("matches 2 files") && notes[1].contains("dep"),
+            "{notes:?}"
+        );
     }
 
     #[test]
@@ -722,6 +811,13 @@ mod tests {
         let exited = "Process 1 launched: 'a.exe'\nProcess 1 exited with status = 0 (0x00000000)\n";
         assert!(summary_of(exited, true).1.contains("no breakpoint stopped it"));
         assert!(!summary_of(exited, false).1.contains("breakpoint"));
+        let one_pending =
+            format!("(lldb) breakpoint set --name \"nope\"\nBreakpoint 1: no locations (pending).\n{exited}");
+        let s = summary_of(&one_pending, true).1;
+        assert!(
+            s.contains("unresolved breakpoint(s): nope; the other breakpoint(s) never"),
+            "{s}"
+        );
 
         let bad = concat!(
             "* thread #1, stop reason = breakpoint 1.1\n",

@@ -1,14 +1,14 @@
 //! `cc_test`: runs CTest in a CMake build directory and parses the results.
 
 use std::process::Command;
-use std::time::Duration;
 
 use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
 
 use crate::diag::parse_ctest;
 
-use super::cc_build::{effective_build_dir, normalize_sanitizers, run_cc_build, CcBuildRequest};
+use super::cc_build::{cargo_project_hint, effective_build_dir, normalize_sanitizers, run_cc_build, CcBuildRequest};
+use super::make::has_makefile;
 use super::report::{finish_report, RunParts, ToolchainRunReport};
 use super::{apply_extra_env, full_command, path_fallback_warning, require_tool, CallContext, ToolchainSource};
 
@@ -29,6 +29,14 @@ pub fn run_cc_test(
     let sanitizers = normalize_sanitizers(&req.build.sanitizers)?;
     let mut build_report = None;
     if req.build_first {
+        let ws = &req.build.workspace;
+        if !ws.join("CMakeLists.txt").is_file() && !has_makefile(ws) {
+            return Err(format!(
+                "no CMakeLists.txt in {}: cc_test runs the CTest tests of a CMake project{}",
+                ws.display(),
+                cargo_project_hint(ws).unwrap_or(" (build a single file with cc_build and run it with run_program)")
+            ));
+        }
         let mut report = run_cc_build(layout, &req.build, ctx)?;
         if !report.ok {
             report.summary = format!("build failed, tests not run: {}", report.summary);
@@ -80,7 +88,7 @@ pub fn run_cc_test(
         // Build warnings stay visible next to the test results.
         parts.diagnostics = b.diagnostics;
         parts.warnings.extend(b.warnings);
-        parts.duration += Duration::from_millis(b.duration_ms);
+        parts.duration += b.elapsed;
         parts.compile_commands = b.compile_commands;
         parts.refresh_clangd = b.refresh_clangd;
     }

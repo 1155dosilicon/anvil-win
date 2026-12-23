@@ -857,6 +857,28 @@ fn find_symbol_byte_offsets(line_text: &str, symbol: &str, mask: &[bool], lang: 
     }
 }
 
+/// Whether a 1-based UTF-16 position is outside comments, strings and literals (`true` when the
+/// file cannot be read).
+pub fn is_code_position(file: &Path, line: u32, col: u32) -> bool {
+    let Some(text) = read_text_lossy(file) else {
+        return true;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let index = line.saturating_sub(1) as usize;
+    let Some(line_text) = lines.get(index) else {
+        return true;
+    };
+    let mask = code_byte_mask_at_line(&lines, index, SourceLexLang::from_path(file));
+    let mut units = 1;
+    for (byte, c) in line_text.char_indices() {
+        if units >= col {
+            return mask.get(byte).copied().unwrap_or(true);
+        }
+        units += c.len_utf16() as u32;
+    }
+    true
+}
+
 /// Resolve a 1-based UTF-16 column for `symbol` on 1-based `line` of `file`.
 ///
 /// Prefers whole-identifier matches in code (outside strings/comments), falling back
@@ -1231,6 +1253,17 @@ mod tests {
         assert_eq!(resolve_symbol_column(&rs, 12, "café", None, None).unwrap(), 21);
         // `occurrence: Some(0)` is rejected cleanly instead of mapping to 1.
         assert!(resolve_symbol_column(&rs, 1, "foo", Some(0), None).is_err());
+    }
+
+    #[test]
+    fn code_positions_exclude_comments_and_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "/// Adds é points.\nfn add() { log(\"add\"); }\n").unwrap();
+        assert!(!is_code_position(&file, 1, 5));
+        assert!(is_code_position(&file, 2, 4));
+        assert!(!is_code_position(&file, 2, 17));
+        assert!(is_code_position(&file, 99, 1));
     }
 
     #[test]

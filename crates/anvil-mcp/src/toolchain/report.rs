@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::diag::{
     compact_template_errors, describe_crash, first_error_line, sanitizer_summary, strip_asan_shadow,
-    CompilerDiagnostic, TestSummary,
+    CompilerDiagnostic, TestFailure, TestSummary,
 };
 
 use super::{CallContext, ToolchainSource};
@@ -28,6 +28,10 @@ const PROGRAM_OUTPUT_CHARS: usize = 6_000;
 const MAX_WARNINGS_ON_ERROR: usize = 5;
 /// Maximum warnings kept when nothing failed and `!verbose`.
 const MAX_WARNINGS_ON_SUCCESS: usize = 20;
+/// Examples of each warning code when the list is longer than that.
+const EXAMPLES_PER_CODE: usize = 5;
+/// Runs slower than this report `duration_ms`.
+pub(super) const SLOW_RUN: Duration = Duration::from_secs(10);
 /// Maximum errors kept when `!verbose`: later ones are usually consequences of the first.
 const MAX_ERRORS: usize = 30;
 /// JSON size of the errors (and, separately, of the warnings) when `!verbose`. Some MCP clients cut the
@@ -50,7 +54,9 @@ pub struct ToolchainRunReport {
     /// One-line outcome, e.g. "cargo check failed with 1 error".
     pub summary: String,
     pub tool: String,
-    pub toolchain: ToolchainSource,
+    /// `path` when a tool came from the PATH instead of Anvil.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<ToolchainSource>,
     #[serde(skip_serializing_if = "is_zero")]
     pub error_count: usize,
     #[serde(skip_serializing_if = "is_zero")]
@@ -80,7 +86,11 @@ pub struct ToolchainRunReport {
     pub timed_out: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub cancelled: bool,
-    pub duration_ms: u64,
+    /// For `run_program`, slow runs and `verbose: true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip)]
+    pub elapsed: Duration,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<CompilerDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,8 +250,8 @@ fn fit_budget(diagnostics: &mut Vec<CompilerDiagnostic>) {
     diagnostics.truncate(fitting.max(1));
 }
 
-/// Keep `max` warnings but at least one per code while there is room, in their original order, so
-/// 60 unused variables do not hide the one uninitialized read.
+/// Of a list longer than `max`, keep a few examples of every code while there is room, in their
+/// original order, so 60 unused variables do not hide the one uninitialized read.
 fn pick_warnings(warnings: Vec<CompilerDiagnostic>, max: usize) -> Vec<CompilerDiagnostic> {
     if warnings.len() <= max {
         return warnings;
@@ -256,6 +266,8 @@ fn pick_warnings(warnings: Vec<CompilerDiagnostic>, max: usize) -> Vec<CompilerD
             (*nth, i)
         })
         .collect();
+    // Warnings without a code have nothing in common.
+    ranked.retain(|&(nth, i)| nth <= EXAMPLES_PER_CODE || warnings[i].code.is_none());
     ranked.sort_unstable();
     let mut keep: Vec<usize> = ranked.into_iter().take(max).map(|(_, i)| i).collect();
     keep.sort_unstable();
@@ -284,7 +296,22 @@ pub(super) fn truncate_tail(text: &str, max_chars: usize) -> (String, bool) {
     (format!("...[truncated]...\n{}", &text[start..]), true)
 }
 
-fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Option<&str>) -> String {
+/// The test a stack overflow killed: `thread 'tests::deep' (1234) has overflowed its stack`.
+fn overflowed_test(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .find(|l| l.starts_with("thread '") && l.contains("overflowed its stack"))
+        .and_then(|l| l.split('\'').nth(1))
+}
+
+/// `errors` is the total and how many of them only repeat a listed one inside toolchain headers.
+fn summarize(
+    p: &RunParts,
+    ok: bool,
+    (errors, follow_ups): (usize, usize),
+    warnings: usize,
+    crash: Option<&str>,
+) -> String {
     let label = &p.label;
     if p.cancelled {
         return format!("{label} cancelled");
@@ -307,9 +334,14 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
                 .map(|f| f.message.lines().next().unwrap_or("").to_string())
                 .unwrap_or_default();
             return format!(
-                "{label}: {} of {} tests failed{}. First failure: {}{}",
+                "{label}: {} of {} tests failed{}{}. First failure: {}{}",
                 t.failed,
                 t.passed + t.failed,
+                if t.ignored > 0 {
+                    format!(" ({} ignored)", t.ignored)
+                } else {
+                    String::new()
+                },
                 warn_suffix(warnings),
                 f.map(|f| f.name.as_str()).unwrap_or("?"),
                 if first_line.is_empty() {
@@ -364,20 +396,18 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
     }
     if errors > 0 {
         let plural = if errors == 1 { "error" } else { "errors" };
-        return format!("{label} failed with {errors} {plural}{}", warn_suffix(warnings));
+        let repeated = if follow_ups > 0 {
+            format!(" ({follow_ups} only repeat a listed one inside library headers)")
+        } else {
+            String::new()
+        };
+        return format!(
+            "{label} failed with {errors} {plural}{repeated}{}",
+            warn_suffix(warnings)
+        );
     }
     if let Some(c) = crash {
-        let test = p
-            .stderr
-            .lines()
-            .find_map(|l| {
-                l.strip_prefix("thread '")?
-                    .split_once("' ")?
-                    .1
-                    .contains("overflowed its stack")
-                    .then_some(l)
-            })
-            .and_then(|l| l.split('\'').nth(1))
+        let test = overflowed_test(&p.stderr)
             .map(|name| format!(" in `{name}`"))
             .unwrap_or_default();
         return format!("{label}: a test program crashed{test}: {c}");
@@ -405,9 +435,11 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
         (false, 0) => (MAX_ERRORS, MAX_WARNINGS_ON_SUCCESS),
         (false, _) => (MAX_ERRORS, MAX_WARNINGS_ON_ERROR),
     };
-    if !ctx.verbose {
-        compact_template_errors(&mut errs);
-    }
+    let follow_ups = if ctx.verbose {
+        0
+    } else {
+        compact_template_errors(&mut errs)
+    };
     errs.truncate(max_errors);
     if !ctx.verbose {
         fit_budget(&mut errs);
@@ -445,7 +477,21 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
     } else {
         None
     };
-    let summary = summarize(&p, ok, errors, warnings, crash.as_deref());
+    let summary = summarize(&p, ok, (errors, follow_ups), warnings, crash.as_deref());
+    if let (true, Some(what), Some(tests)) = (test_crash, &crash, &mut p.tests) {
+        // libtest dies before it can count the test.
+        let name = overflowed_test(&p.stderr);
+        tests.failed = 1;
+        tests.unexplained = name.is_none();
+        tests.failures.push(TestFailure {
+            name: name.unwrap_or("(unknown: the test program crashed)").to_string(),
+            message: what.clone(),
+            file: None,
+            line: None,
+            col: None,
+            output: None,
+        });
+    }
 
     let explained = errors > 0 || p.tests.as_ref().is_some_and(|t| t.failed > 0 && !t.unexplained);
     let include_meta = ctx.verbose || (!ok && !explained && !p.program);
@@ -481,7 +527,7 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
         ok,
         summary,
         tool: p.tool,
-        toolchain: p.toolchain,
+        toolchain: Some(p.toolchain).filter(|t| *t == ToolchainSource::Path && !p.program),
         error_count: errors,
         warning_count: warnings,
         errors_omitted,
@@ -493,7 +539,8 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
         exit_code,
         timed_out: p.timed_out,
         cancelled: p.cancelled,
-        duration_ms: p.duration.as_millis() as u64,
+        duration_ms: (ctx.verbose || p.program || p.duration >= SLOW_RUN).then_some(p.duration.as_millis() as u64),
+        elapsed: p.duration,
         diagnostics: p.diagnostics,
         tests: p.tests,
         crash,
@@ -515,7 +562,6 @@ mod tests {
     use std::process::Command;
 
     use crate::diag::parse_cargo_json_diagnostics;
-    use crate::diag::TestFailure;
 
     fn diag(level: &str, msg: &str) -> CompilerDiagnostic {
         let (mut d, _) = parse_cargo_json_diagnostics(&format!(
@@ -538,11 +584,36 @@ mod tests {
         assert_eq!(r.warning_count, 300);
         assert_eq!(r.warnings_omitted, 300 - r.diagnostics.len());
         assert_eq!(r.warnings_by_code["-Wunused"], 299);
+        assert_eq!(r.diagnostics.len(), EXAMPLES_PER_CODE + 1);
+        assert!(r.toolchain.is_none() && r.duration_ms.is_none());
         assert!(r
             .diagnostics
             .iter()
             .any(|d| d.code.as_deref() == Some("-Wuninitialized")));
         assert!(serde_json::to_string(&r).unwrap().len() < 10_000);
+    }
+
+    #[test]
+    fn a_test_that_kills_the_program_counts_as_failed() {
+        let run = |stderr: &str| {
+            let mut p = RunParts::new("cargo test", "cargo", ToolchainSource::Anvil, Path::new("C:\\w"));
+            p.status = Some(Command::new("cmd").args(["/C", "exit -1073741571"]).status().unwrap());
+            p.stderr = stderr.into();
+            p.tests = Some(TestSummary {
+                passed: 1,
+                ..TestSummary::default()
+            });
+            finish_report(&CallContext::default(), p)
+        };
+        let r = run("\nthread 'tests::deep' (1234) has overflowed its stack\n");
+        let tests = r.tests.unwrap();
+        assert!(r.summary.contains("crashed in `tests::deep`"), "{}", r.summary);
+        assert_eq!((tests.failed, tests.failures[0].name.as_str()), (1, "tests::deep"));
+        assert!(tests.failures[0].message.contains("stack overflow") && r.command.is_empty());
+        // Without a name the raw output is the only clue: keep it.
+        let r = run("process didn't exit successfully\n");
+        assert_eq!(r.tests.unwrap().failed, 1);
+        assert!(r.stderr.contains("exit successfully"));
     }
 
     #[test]
