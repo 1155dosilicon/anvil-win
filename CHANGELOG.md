@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.8
+Shorter backtraces and warning lists.
+- **MCP (`anvil-mcp`):**
+  - `debug_run` leaves the frames of Rust's `std`, libc++ and the CRT startup out of `backtrace`, so a Rust panic shows your functions instead of about 28 frames. `frames_omitted` counts them, `index` keeps LLDB's numbers, a crash inside the runtime still shows where it happened, and `verbose: true` returns every frame.
+  - `lsp_diagnostics` answers a long list with all errors (up to 40) and up to 5 examples of each other code, plus `warnings_by_code`, instead of 40 near-identical warnings. The new `verbose: true` lists up to 200.
+
 ## 0.7.7
 Reports that no longer hide problems, and much smaller responses for template errors and long warning lists.
 - **Wrong or missing results (`anvil-mcp`, `anvil-lsp`):**
