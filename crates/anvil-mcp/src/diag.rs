@@ -1637,6 +1637,9 @@ pub fn parse_rustfmt_check(stdout: &str) -> Vec<CompilerDiagnostic> {
     out
 }
 
+/// Longer function names lose their type arguments.
+const MAX_FUNCTION_NAME: usize = 80;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Frame {
     pub index: u32,
@@ -1696,6 +1699,15 @@ impl LldbOutcome {
             let omitted = self.backtrace.len() - 2 * BACKTRACE_EDGE;
             self.backtrace.drain(BACKTRACE_EDGE..BACKTRACE_EDGE + omitted);
             *self.frames_omitted.get_or_insert(0) += omitted;
+        }
+    }
+
+    /// Leave the type arguments out of very long function names.
+    pub fn shorten_functions(&mut self) {
+        for f in &mut self.backtrace {
+            if f.function.len() > MAX_FUNCTION_NAME {
+                f.function = without_type_arguments(&f.function);
+            }
         }
     }
 
@@ -1770,6 +1782,38 @@ impl LldbOutcome {
             }
         }
         self.variables = joined;
+    }
+}
+
+/// `a::Ser<&mut Vec<u8>>::map::<T>(x=1)` -> `a::Ser<…>::map::<…>(x=1)`. A qualified path such as
+/// `<Point as Serialize>::go` keeps its outer brackets. Unbalanced names stay as they are.
+fn without_type_arguments(name: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut previous = ' ';
+    for (at, c) in name.char_indices() {
+        // The arguments hold values, not types.
+        if depth == 0 && c == '(' && !name[at..].starts_with("(anonymous") {
+            out.push_str(&name[at..]);
+            return out;
+        }
+        let opens = c == '<' && (depth > 0 || previous.is_alphanumeric() || matches!(previous, '_' | ':'));
+        if opens && !out.ends_with("operator") {
+            if depth == 0 {
+                out.push_str("<…>");
+            }
+            depth += 1;
+        } else if depth == 0 {
+            out.push(c);
+        } else if c == '>' && previous != '-' {
+            depth -= 1;
+        }
+        previous = c;
+    }
+    if depth == 0 {
+        out
+    } else {
+        name.to_string()
     }
 }
 
@@ -2040,6 +2084,27 @@ mod tests {
         assert!(d.notes[0].ends_with("comp.h:42"), "{d:?}");
         assert!(!d.notes.iter().any(|n| n.contains("sort.h")), "{d:?}");
         assert_eq!(diags[1].line, Some(9));
+    }
+
+    #[test]
+    fn long_function_names_lose_type_arguments() {
+        let short = |n: &str| without_type_arguments(n);
+        assert_eq!(
+            short("<&mut s::Ser<&mut Vec<u8>> as c::Ser>::map(self={a:1}, len=Some(1))"),
+            "<&mut s::Ser<…> as c::Ser>::map(self={a:1}, len=Some(1))"
+        );
+        assert_eq!(
+            short("s::to_writer::<&mut Vec<u8>, fn(A) -> B>(x=1)"),
+            "s::to_writer::<…>(x=1)"
+        );
+        for same in [
+            "a::operator<(x=1)",
+            "std::operator<<char>(a=1)",
+            "f(s=\"a<b>c\")",
+            "a::operator->()",
+        ] {
+            assert_eq!(short(same), same);
+        }
     }
 
     #[test]

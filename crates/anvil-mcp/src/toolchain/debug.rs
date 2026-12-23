@@ -658,6 +658,7 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
         outcome.shorten_backtrace();
         outcome.shorten_variables();
         outcome.join_variables();
+        outcome.shorten_functions();
     }
     let printed = format!("{}\n{}", program_output(&stdout), program_stderr.trim_end());
     let printed = printed.trim_matches('\n');

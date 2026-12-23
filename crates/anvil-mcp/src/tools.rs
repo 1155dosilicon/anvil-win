@@ -9,8 +9,8 @@ use anvil_agents::skills as agent_skills;
 use anvil_core::{EnvMode, InstallLayout};
 use anvil_env::doctor::{run_doctor, DoctorOptions};
 use anvil_lsp::{
-    attach_location_snippets, is_code_position, read_line_snippet, resolve_symbol_column, CallDirection, LanguageKind,
-    LspPool,
+    attach_location_snippets, identifier_at, is_code_position, mentions_outside_code, read_line_snippet,
+    resolve_symbol_column, CallDirection, LanguageKind, LspPool,
 };
 
 use crate::diag::is_toolchain_header;
@@ -27,6 +27,8 @@ const MAX_REFS: usize = 100;
 const MAX_LSP_ERRORS: usize = 40;
 const MAX_LSP_WARNINGS: usize = 20;
 /// Warnings shown of one code when there are more than [`MAX_LSP_WARNINGS`].
+/// Comment and string mentions listed after a rename.
+const MAX_LEFT_MENTIONS: usize = 8;
 const MAX_INTERNAL_NOTES: usize = 2;
 const LSP_EXAMPLES_PER_CODE: usize = 5;
 /// Diagnostics per file with `verbose: true`.
@@ -1670,6 +1672,7 @@ impl ToolRegistry {
             return ToolCallOutcome::err("missing required parameter `new_name`");
         };
         let apply = bool_arg(args, "apply").unwrap_or(true);
+        let old_name = identifier_at(&path, line, col).unwrap_or_default();
         match self
             .lsp
             .rename_with_cancel(&path, line, col, new_name, apply, Some(&ctx.cancel))
@@ -1686,6 +1689,23 @@ impl ToolRegistry {
                 let files = outcome.changes.len();
                 let mut payload = serde_json::to_value(&outcome).expect("rename outcome serializes");
                 payload["ok"] = json!(true);
+                let left: Vec<String> = outcome
+                    .changes
+                    .iter()
+                    .flat_map(|c| {
+                        let file = c.new_file.as_ref().unwrap_or(&c.file);
+                        let lines = mentions_outside_code(file, &old_name);
+                        lines.into_iter().map(move |l| format!("{}:{l}", file.display()))
+                    })
+                    .collect();
+                if !left.is_empty() {
+                    let more = left.len().saturating_sub(MAX_LEFT_MENTIONS);
+                    payload["warnings"] = json!([format!(
+                        "`{old_name}` also appears in comments or strings, which a rename does not change (check doc examples that call it): {}{}",
+                        left[..left.len() - more].join(", "),
+                        if more > 0 { format!(" (+{more} more)") } else { String::new() }
+                    )]);
+                }
                 payload["summary"] = json!(format!(
                     "{} {} edit(s) in {files} file(s){}",
                     if outcome.applied { "applied" } else { "planned" },

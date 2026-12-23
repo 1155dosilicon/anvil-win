@@ -879,6 +879,54 @@ pub fn is_code_position(file: &Path, line: u32, col: u32) -> bool {
     true
 }
 
+/// The identifier at (or ending at) a 1-based UTF-16 position.
+pub fn identifier_at(file: &Path, line: u32, col: u32) -> Option<String> {
+    let text = read_text_lossy(file)?;
+    let line_text = text.lines().nth(line.checked_sub(1)? as usize)?;
+    let mut units = 1;
+    let at = line_text
+        .char_indices()
+        .find(|(_, c)| {
+            let here = units >= col;
+            units += c.len_utf16() as u32;
+            here
+        })
+        .map_or(line_text.len(), |(byte, _)| byte);
+    let start = line_text[..at]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_ident_char(*c))
+        .last()
+        .map_or(at, |(byte, _)| byte);
+    let name: String = line_text[start..].chars().take_while(|c| is_ident_char(*c)).collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// 1-based lines where `name` appears as a whole word in a comment or string: a semantic rename
+/// leaves those alone, doc examples that call it included.
+pub fn mentions_outside_code(file: &Path, name: &str) -> Vec<u32> {
+    let Some(text) = read_text_lossy(file).filter(|_| !name.is_empty()) else {
+        return Vec::new();
+    };
+    let lang = SourceLexLang::from_path(file);
+    let mut state = LexState::Code;
+    let mut found = Vec::new();
+    for (number, line) in (1..).zip(text.lines()) {
+        let mut mask = vec![true; line.len()];
+        scan_source_line(line, lang, &mut state, Some(&mut mask));
+        let mentioned = line.match_indices(name).any(|(at, _)| {
+            let end = at + name.len();
+            !mask[at]
+                && !line[..at].chars().next_back().is_some_and(is_ident_char)
+                && !line[end..].chars().next().is_some_and(is_ident_char)
+        });
+        if mentioned {
+            found.push(number);
+        }
+    }
+    found
+}
+
 /// Resolve a 1-based UTF-16 column for `symbol` on 1-based `line` of `file`.
 ///
 /// Prefers whole-identifier matches in code (outside strings/comments), falling back
@@ -1253,6 +1301,19 @@ mod tests {
         assert_eq!(resolve_symbol_column(&rs, 12, "café", None, None).unwrap(), 21);
         // `occurrence: Some(0)` is rejected cleanly instead of mapping to 1.
         assert!(resolve_symbol_column(&rs, 1, "foo", Some(0), None).is_err());
+    }
+
+    #[test]
+    fn mentions_a_rename_leaves_behind_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        let text = "/// let é = m::add(1);\npub fn add() {}\n/* address\n add */ fn f() { add(); }\nconst S: &str = \"add\";\n";
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(mentions_outside_code(&file, "add"), [1, 4, 5]);
+        assert_eq!(identifier_at(&file, 2, 8).as_deref(), Some("add"));
+        assert_eq!(identifier_at(&file, 2, 11).as_deref(), Some("add"));
+        assert_eq!(identifier_at(&file, 1, 16).as_deref(), Some("add"));
+        assert_eq!(identifier_at(&file, 2, 13), None);
     }
 
     #[test]
