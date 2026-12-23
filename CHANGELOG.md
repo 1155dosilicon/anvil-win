@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.9
+Fixes from having two other AI agents use every tool and report what misled them.
+- **Wrong or missing results (`anvil-mcp`):**
+  - `rust_cargo` test: a failing doctest points to its line in your source, not to a line of the file rustdoc generates. A test that crashes the test program counts in `tests.failed` and is listed in `tests.failures`.
+  - `debug_run`: `backtrace` has full source paths. `warnings` say when a breakpoint moved to another line or matches files of the same name in several crates, and breakpoints that were never reached are reported even if another one is unresolved. A Rust panic has `stop_reason: "Rust panic"` instead of the number of Anvil's own breakpoint.
+  - `rust_cargo` says which `Cargo.toml` was used when `workspace` has none, and points to `run_program` for `action: "run"`. `cc_build` and `cc_test` point to `rust_cargo` in a Cargo project.
+  - `cc_build`: `std::println` and other C++23 names suggest `-std=c++23` instead of `printf`. Undefined symbols have `file` and `line` when the object has debug info, and the summary says how many errors only repeat a listed one inside library headers.
+  - `cc_format` says how many files changed or need formatting.
+  - LSP tools say when an empty answer is due to `symbol` being in a comment or string. `lsp_call_hierarchy` returns an empty list for a direction without calls, and an `lsp_rename` preview shows the line of each edit.
+- **Smaller responses:**
+  - A refused call returns only `error`; `summary` repeated it.
+  - `toolchain` appears only for tools taken from the PATH, and `duration_ms` only for `run_program`, runs over 10 seconds and `verbose: true`.
+  - Long compiler warning lists show up to 5 examples of each code.
+  - `lsp_diagnostics` drops the remaining hints that repeat an error inside a macro and most notes about libc++ internals, and lists clean files in one short entry. `lsp_symbols` with `file` does not repeat the path in every symbol.
+  - `debug_run` lists each variable in one entry.
+  - The note about the default clang-tidy checks needs `verbose: true`.
+
 ## 0.7.8
 Shorter backtraces and warning lists.
 - **MCP (`anvil-mcp`):**
