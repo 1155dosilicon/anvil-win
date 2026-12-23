@@ -75,8 +75,33 @@ pub(super) fn built_executables(build_dir: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    // Ninja never deletes the output of a target that was removed or renamed.
+    let current = ninja_executables(build_dir);
+    if !current.is_empty() {
+        found.retain(|exe| current.contains(&path_key(exe)));
+    }
     found.sort();
     found
+}
+
+fn path_key(path: &Path) -> String {
+    path.display().to_string().replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Executables that `build.ninja` links (empty when it links none itself, e.g. a superbuild).
+fn ninja_executables(build_dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(build_dir.join("build.ninja")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let (outputs, rule) = l.strip_prefix("build ")?.split_once(": ")?;
+            // `build app.exe | app.lib: CXX_EXECUTABLE_LINKER__app_Debug ...`
+            let exe = outputs.split(" | ").next()?.trim();
+            rule.contains("_EXECUTABLE_LINKER__")
+                .then(|| path_key(&build_dir.join(exe.replace("$ ", " ").replace("$:", ":"))))
+        })
+        .collect()
 }
 
 /// Format a warning when a binary (or a non-system DLL it loads) mixes `msvcrt.dll` and UCRT.

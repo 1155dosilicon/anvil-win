@@ -63,6 +63,9 @@ pub fn run_cc_test(
     if ctest.source == ToolchainSource::Anvil {
         ToolEnv::for_layout(layout).apply(&mut cmd);
     }
+    // UBSan reports and carries on with exit code 0, and CTest hides the output of tests that pass:
+    // without this, undefined behaviour is an "all tests passed".
+    cmd.env("UBSAN_OPTIONS", "halt_on_error=1");
     apply_extra_env(&mut cmd, &req.build.env);
     let out = ctx
         .run(&mut cmd, req.build.timeout, "ctest", None)

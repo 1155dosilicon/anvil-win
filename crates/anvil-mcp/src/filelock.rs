@@ -126,6 +126,8 @@ pub fn extract_locked_paths(text: &str, bases: &[&Path]) -> Vec<PathBuf> {
             .or_else(|| extract_after(&lower, line, "cannot open output file "))
             .or_else(|| extract_after(&lower, line, "cannot open file "))
             .or_else(|| extract_after(&lower, line, "could not write output to "))
+            // lld 22+
+            .or_else(|| extract_after(&lower, line, "failed to write output "))
             // `cargo clean`
             .or_else(|| extract_after(&lower, line, "failed to remove file "));
         let Some(raw) = candidate else {

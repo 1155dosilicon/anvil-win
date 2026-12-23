@@ -18,8 +18,9 @@ description: CMakeLists.txt setup for Windows x86_64 with Anvil (Ninja, standalo
 2. **Test**: `cc_test(workspace: ".")` builds then runs `ctest --output-on-failure`
    (supports `sanitizers`, `env`).
 3. **Debug**: `debug_run(program: "...", stdin: "...", env: {"K": "V"}, breakpoints: ["file.cpp:42 ignore 5 if i == 50"], commands: ["frame select 1", "p expr"])`
-   returns structured `stop_reason`, `backtrace`, frame `variables`, and
-   `unresolved_breakpoints`.
+   returns structured `state`, `stop_reason`, `backtrace`, `variables` of the first
+   user frame, `program_output`, and `unresolved_breakpoints`; `transcript` has the
+   output of `commands`.
 
 ## Minimal CMakeLists.txt template
 

@@ -1,6 +1,7 @@
 //! [`ToolchainRunReport`]: the JSON every runner returns, built from [`RunParts`] by [`finish_report`]
 //! (one-line `summary`, errors before warnings, raw output only when it adds information).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,7 +9,8 @@ use anvil_env::process::Captured;
 use serde::Serialize;
 
 use crate::diag::{
-    describe_crash, first_error_line, sanitizer_summary, strip_asan_shadow, CompilerDiagnostic, TestSummary,
+    compact_template_errors, describe_crash, first_error_line, sanitizer_summary, strip_asan_shadow,
+    CompilerDiagnostic, TestSummary,
 };
 
 use super::{CallContext, ToolchainSource};
@@ -21,9 +23,19 @@ const FAIL_OUTPUT_CHARS: usize = 6_000;
 /// (everything is in `diagnostics`/`tests`; `verbose: true` brings the raw text back).
 const CONTEXT_OUTPUT_CHARS: usize = 0;
 /// Output kept for `run_program` (the output *is* the result).
-const PROGRAM_OUTPUT_CHARS: usize = 8_000;
+const PROGRAM_OUTPUT_CHARS: usize = 6_000;
 /// Maximum warnings kept alongside errors when `!verbose` (errors always come first).
 const MAX_WARNINGS_ON_ERROR: usize = 5;
+/// Maximum warnings kept when nothing failed and `!verbose`.
+const MAX_WARNINGS_ON_SUCCESS: usize = 20;
+/// Maximum errors kept when `!verbose`: later ones are usually consequences of the first.
+const MAX_ERRORS: usize = 30;
+/// JSON size of the errors (and, separately, of the warnings) when `!verbose`. Some MCP clients cut the
+/// middle out of an error result over ~10,000 characters, which can be the part that matters.
+const MAX_DIAGNOSTIC_BYTES: usize = 7_000;
+/// Maximum errors and warnings (each) kept with `verbose: true`.
+const MAX_VERBOSE_DIAGNOSTICS: usize = 200;
+
 pub(super) fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -43,9 +55,16 @@ pub struct ToolchainRunReport {
     pub error_count: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub warning_count: usize,
-    /// Warnings left out of `diagnostics` because errors were present (`verbose: true` includes all).
+    /// Errors left out of `diagnostics`: follow-ups inside toolchain headers of one that is listed,
+    /// or past the cap (`verbose: true` includes them).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub errors_omitted: usize,
+    /// Warnings left out of `diagnostics` (`verbose: true` includes them).
     #[serde(skip_serializing_if = "is_zero")]
     pub warnings_omitted: usize,
+    /// All warnings by code, when some were left out.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub warnings_by_code: BTreeMap<String, usize>,
     /// Notes from Anvil itself (PATH fallbacks, ignored options).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -180,6 +199,74 @@ pub(super) fn clean_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "")
 }
 
+/// Keep the start and, mostly, the end of a program's output in about `max_chars`, cut at line breaks
+/// and saying how much is missing: the first error is often at the top, the result at the bottom.
+pub(super) fn truncate_middle(text: &str, max_chars: usize) -> (String, bool) {
+    if text.len() <= max_chars {
+        return (text.to_string(), false);
+    }
+    let boundary = |mut at: usize| {
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let head_end = boundary(max_chars / 4);
+    let tail_start = boundary(text.len() - (max_chars - max_chars / 4));
+    // Whole lines, unless a single line is longer than the budget.
+    let head = text[..head_end].rfind('\n').map_or(&text[..head_end], |n| &text[..n]);
+    let tail = &text[tail_start..];
+    let tail = tail.find('\n').map_or(tail, |n| &tail[n + 1..]);
+    let cut = &text[head.len()..text.len() - tail.len()];
+    let lines = cut.matches('\n').count().saturating_sub(1);
+    let what = if lines > 0 {
+        format!("{lines} lines, {} bytes", cut.len())
+    } else {
+        format!("{} bytes", cut.len())
+    };
+    (format!("{head}\n...[{what} omitted]...\n{tail}"), true)
+}
+
+/// Drop the last diagnostics past [`MAX_DIAGNOSTIC_BYTES`]; at least one stays.
+fn fit_budget(diagnostics: &mut Vec<CompilerDiagnostic>) {
+    let mut used = 0;
+    let fitting = diagnostics
+        .iter()
+        .take_while(|d| {
+            used += serde_json::to_string(d).map_or(0, |s| s.len());
+            used <= MAX_DIAGNOSTIC_BYTES
+        })
+        .count();
+    diagnostics.truncate(fitting.max(1));
+}
+
+/// Keep `max` warnings but at least one per code while there is room, in their original order, so
+/// 60 unused variables do not hide the one uninitialized read.
+fn pick_warnings(warnings: Vec<CompilerDiagnostic>, max: usize) -> Vec<CompilerDiagnostic> {
+    if warnings.len() <= max {
+        return warnings;
+    }
+    let mut seen: BTreeMap<Option<String>, usize> = BTreeMap::new();
+    let mut ranked: Vec<(usize, usize)> = warnings
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let nth = seen.entry(d.code.clone()).or_default();
+            *nth += 1;
+            (*nth, i)
+        })
+        .collect();
+    ranked.sort_unstable();
+    let mut keep: Vec<usize> = ranked.into_iter().take(max).map(|(_, i)| i).collect();
+    keep.sort_unstable();
+    warnings
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| keep.binary_search(i).is_ok())
+        .map(|(_, d)| d)
+        .collect()
+}
+
 /// Keep the last `max_chars` of `text`; `true` when something was cut.
 /// `max_chars == 0` means "leave the output out" (see [`ToolchainRunReport::output_omitted`]).
 pub(super) fn truncate_tail(text: &str, max_chars: usize) -> (String, bool) {
@@ -232,6 +319,19 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
                 }
             );
         }
+        if ok && t.passed == 0 {
+            let skipped: Vec<String> = [(t.filtered_out, "filtered out"), (t.ignored, "ignored")]
+                .iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, what)| format!("{n} {what}"))
+                .collect();
+            let why = if skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", skipped.join(", "))
+            };
+            return format!("{label}: no tests ran{why}{}", warn_suffix(warnings));
+        }
         if ok {
             let ignored = if t.ignored > 0 {
                 format!(" ({} ignored)", t.ignored)
@@ -266,6 +366,22 @@ fn summarize(p: &RunParts, ok: bool, errors: usize, warnings: usize, crash: Opti
         let plural = if errors == 1 { "error" } else { "errors" };
         return format!("{label} failed with {errors} {plural}{}", warn_suffix(warnings));
     }
+    if let Some(c) = crash {
+        let test = p
+            .stderr
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("thread '")?
+                    .split_once("' ")?
+                    .1
+                    .contains("overflowed its stack")
+                    .then_some(l)
+            })
+            .and_then(|l| l.split('\'').nth(1))
+            .map(|name| format!(" in `{name}`"))
+            .unwrap_or_default();
+        return format!("{label}: a test program crashed{test}: {c}");
+    }
     let code = p
         .status
         .and_then(|s| s.code())
@@ -281,39 +397,57 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
     let ok = p.status.is_some_and(|s| s.success());
     let errors = p.diagnostics.iter().filter(|d| d.level == "error").count();
     let warnings = p.diagnostics.iter().filter(|d| d.level == "warning").count();
-    let mut warnings_omitted = 0;
-    if errors > 0 {
-        // Put errors before warnings (stable order within each group) and cap noisy
-        // secondary warnings unless `verbose: true`.
-        let (mut errs, mut rest): (Vec<_>, Vec<_>) = p.diagnostics.into_iter().partition(|d| d.level == "error");
-        if !ctx.verbose {
-            let mut kept_warnings = 0;
-            rest.retain(|d| {
-                if d.level == "warning" {
-                    if kept_warnings < MAX_WARNINGS_ON_ERROR {
-                        kept_warnings += 1;
-                        true
-                    } else {
-                        warnings_omitted += 1;
-                        false
-                    }
-                } else {
-                    true
-                }
-            });
-        }
-        errs.extend(rest);
-        p.diagnostics = errs;
+    // Errors first, then warnings (stable order within each group).
+    let (mut errs, rest): (Vec<_>, Vec<_>) = p.diagnostics.into_iter().partition(|d| d.level == "error");
+    let (warns, other): (Vec<_>, Vec<_>) = rest.into_iter().partition(|d| d.level == "warning");
+    let (max_errors, max_warnings) = match (ctx.verbose, errors) {
+        (true, _) => (MAX_VERBOSE_DIAGNOSTICS, MAX_VERBOSE_DIAGNOSTICS),
+        (false, 0) => (MAX_ERRORS, MAX_WARNINGS_ON_SUCCESS),
+        (false, _) => (MAX_ERRORS, MAX_WARNINGS_ON_ERROR),
+    };
+    if !ctx.verbose {
+        compact_template_errors(&mut errs);
     }
+    errs.truncate(max_errors);
+    if !ctx.verbose {
+        fit_budget(&mut errs);
+    }
+    let errors_omitted = errors - errs.len();
+    let mut warnings_by_code = BTreeMap::new();
+    for d in &warns {
+        *warnings_by_code
+            .entry(d.code.clone().unwrap_or_else(|| "other".into()))
+            .or_default() += 1;
+    }
+    let mut warns = pick_warnings(warns, max_warnings);
+    if !ctx.verbose {
+        fit_budget(&mut warns);
+    }
+    let warnings_omitted = warnings - warns.len();
+    if warnings_omitted == 0 {
+        warnings_by_code.clear();
+    }
+    errs.extend(warns);
+    errs.extend(other);
+    for d in &mut errs {
+        for fix in &mut d.fixes {
+            if d.file.as_ref() == Some(&fix.file) {
+                fix.file.clear();
+            }
+        }
+    }
+    p.diagnostics = errs;
     let exit_code = p.status.and_then(|s| s.code());
-    let crash = if p.program {
+    // A test program that dies takes its exit code to `cargo test`; compilers have their own messages.
+    let test_crash = !ok && errors == 0 && p.tests.as_ref().is_some_and(|t| t.failed == 0);
+    let crash = if p.program || test_crash {
         exit_code.and_then(describe_crash)
     } else {
         None
     };
     let summary = summarize(&p, ok, errors, warnings, crash.as_deref());
 
-    let explained = errors > 0 || p.tests.as_ref().is_some_and(|t| t.failed > 0);
+    let explained = errors > 0 || p.tests.as_ref().is_some_and(|t| t.failed > 0 && !t.unexplained);
     let include_meta = ctx.verbose || (!ok && !explained && !p.program);
     let limit = if ctx.verbose {
         VERBOSE_OUTPUT_CHARS
@@ -339,8 +473,9 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
         }
     }
     let has_raw = !raw_stdout.trim().is_empty() || !raw_stderr.trim().is_empty();
-    let (stdout, t1) = truncate_tail(raw_stdout.trim_end(), limit);
-    let (stderr, t2) = truncate_tail(raw_stderr.trim_end(), limit);
+    let truncate = if p.program { truncate_middle } else { truncate_tail };
+    let (stdout, t1) = truncate(raw_stdout.trim_end(), limit);
+    let (stderr, t2) = truncate(raw_stderr.trim_end(), limit);
 
     ToolchainRunReport {
         ok,
@@ -349,7 +484,9 @@ pub(super) fn finish_report(ctx: &CallContext, mut p: RunParts) -> ToolchainRunR
         toolchain: p.toolchain,
         error_count: errors,
         warning_count: warnings,
+        errors_omitted,
         warnings_omitted,
+        warnings_by_code,
         warnings: p.warnings,
         command: if include_meta { p.command } else { Vec::new() },
         cwd: if include_meta { Some(p.cwd) } else { None },
@@ -385,6 +522,38 @@ mod tests {
             "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"{level}\",\"message\":\"{msg}\",\"spans\":[{{\"file_name\":\"src/a.rs\",\"line_start\":3,\"column_start\":5,\"is_primary\":true}}],\"children\":[]}}}}"
         ));
         d.remove(0)
+    }
+
+    #[test]
+    fn many_warnings_are_counted_and_sampled_by_code() {
+        let status = Command::new("cmd").args(["/C", "exit 0"]).status().unwrap();
+        let mut p = RunParts::new("clang", "clang", ToolchainSource::Anvil, Path::new("C:\\w"));
+        p.status = Some(status);
+        for i in 0..300 {
+            let mut d = diag("warning", &format!("unused {i}"));
+            d.code = Some(if i == 299 { "-Wuninitialized" } else { "-Wunused" }.into());
+            p.diagnostics.push(d);
+        }
+        let r = finish_report(&CallContext::default(), p);
+        assert_eq!(r.warning_count, 300);
+        assert_eq!(r.warnings_omitted, 300 - r.diagnostics.len());
+        assert_eq!(r.warnings_by_code["-Wunused"], 299);
+        assert!(r
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("-Wuninitialized")));
+        assert!(serde_json::to_string(&r).unwrap().len() < 10_000);
+    }
+
+    #[test]
+    fn long_program_output_keeps_both_ends() {
+        let text: String = (0..5_000).map(|i| format!("line {i}\n")).collect();
+        let (cut, truncated) = truncate_middle(text.trim_end(), 1_000);
+        assert!(truncated && cut.len() < 1_100, "{}", cut.len());
+        assert!(cut.starts_with("line 0\n") && cut.ends_with("line 4999"), "{cut}");
+        assert!(cut.contains("lines, "), "{cut}");
+        let (one_line, _) = truncate_middle(&"é".repeat(5_000), 1_001);
+        assert!(one_line.starts_with('é') && one_line.contains("bytes omitted"));
     }
 
     #[test]
@@ -437,6 +606,8 @@ mod tests {
 
         let mut p = base(fail_status);
         p.tests = Some(TestSummary {
+            filtered_out: 0,
+            unexplained: false,
             passed: 2,
             failed: 1,
             ignored: 0,

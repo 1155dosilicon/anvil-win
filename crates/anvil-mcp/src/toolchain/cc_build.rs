@@ -9,7 +9,7 @@ use std::time::Duration;
 use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
 
-use crate::diag::{absolutize_diagnostics, parse_clang_diagnostics};
+use crate::diag::{absolutize_diagnostics, parse_clang_diagnostics, CompilerDiagnostic};
 
 use super::artifacts::{built_executables, crt_mix_warnings, standalone_warning};
 use super::cc_files::compile_cc_files;
@@ -88,6 +88,26 @@ pub(super) fn normalize_sanitizers(raw: &[String]) -> Result<Vec<String>, String
     Ok(out)
 }
 
+/// CMake lists `-D` variables the project never read. Keep the caller's (a mistyped option), not the
+/// `CMAKE_*` ones Anvil always passes (`CMAKE_C_COMPILER` in a C++-only project).
+fn drop_own_unused_variables(diagnostics: &mut Vec<CompilerDiagnostic>, extra_args: &[String]) {
+    const UNUSED: &str = "Manually-specified variables were not used by the project:";
+    diagnostics.retain_mut(|d| {
+        let Some(names) = d.message.strip_prefix(UNUSED) else {
+            return true;
+        };
+        let theirs: Vec<&str> = names
+            .split_whitespace()
+            .filter(|n| !n.starts_with("CMAKE_") || extra_args.iter().any(|a| a.contains(n)))
+            .collect();
+        if theirs.is_empty() {
+            return false;
+        }
+        d.message = format!("{UNUSED} {}", theirs.join(" "));
+        true
+    });
+}
+
 pub(super) fn effective_build_dir(req: &CcBuildRequest, sanitizers: &[String]) -> PathBuf {
     let dir_name = if !req.build_dir_explicit && !sanitizers.is_empty() && req.build_dir == "build" {
         "build-san"
@@ -100,6 +120,12 @@ pub(super) fn effective_build_dir(req: &CcBuildRequest, sanitizers: &[String]) -
     } else {
         req.workspace.join(p)
     }
+}
+
+/// `CMAKE_BUILD_TYPE` the build directory of `req` was configured with.
+pub fn configured_build_type(req: &CcBuildRequest) -> Option<String> {
+    let sanitizers = normalize_sanitizers(&req.sanitizers).ok()?;
+    read_cmake_cache_value(&effective_build_dir(req, &sanitizers), "CMAKE_BUILD_TYPE").filter(|t| !t.is_empty())
 }
 
 /// Build a C/C++/NASM project via CMake + Ninja (generating `compile_commands.json`),
@@ -150,6 +176,7 @@ pub fn run_cc_build(
     .iter()
     .any(|v| v.as_deref().is_some_and(|s| s.contains("-fsanitize=")));
     let mut did_configure = false;
+    let mut configure_diagnostics = Vec::new();
     let cfg_elapsed = if can_skip_cmake_configure(&build_path, req, &sanitizers, cached_linker_flags.as_deref()) {
         Duration::ZERO
     } else {
@@ -202,9 +229,10 @@ pub fn run_cc_build(
         let cfg_out = ctx
             .run(&mut cfg_cmd, req.timeout, "cmake configure", None)
             .map_err(|e| format!("failed to run cmake configure: {e}"))?;
+        let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", cfg_out.stdout, cfg_out.stderr));
+        absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+        drop_own_unused_variables(&mut diagnostics, &req.extra_args);
         if !cfg_out.success() {
-            let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", cfg_out.stdout, cfg_out.stderr));
-            absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
             let mut parts =
                 RunParts::new("cmake configure", "cmake", toolchain, &req.workspace).captured(&cfg_out, req.timeout);
             parts.warnings = warnings;
@@ -212,6 +240,7 @@ pub fn run_cc_build(
             parts.diagnostics = diagnostics;
             return Ok(finish_report(ctx, parts));
         }
+        configure_diagnostics = diagnostics;
         cfg_out.elapsed
     };
 
@@ -257,6 +286,7 @@ pub fn run_cc_build(
     let combined_build = format!("{}\n{}", build_out.stdout, build_out.stderr);
     let mut diagnostics = parse_clang_diagnostics(&combined_build);
     absolutize_diagnostics(&mut diagnostics, &[&build_path, &req.workspace]);
+    diagnostics.splice(0..0, configure_diagnostics);
 
     let built_exes = if build_out.success() {
         let exes = built_executables(&build_path);

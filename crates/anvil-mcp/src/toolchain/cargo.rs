@@ -50,6 +50,48 @@ fn check_cargo_workspace(workspace: &Path, extra_args: &[String]) -> Result<(), 
     Ok(())
 }
 
+/// `cargo:warning=...` from build scripts (`warning: pkg@0.1.0: libfoo not found`): Cargo prints them
+/// on stderr only, and they are how a build script reports a degraded build.
+fn build_script_warnings(stderr: &str) -> Vec<String> {
+    const MAX: usize = 10;
+    let mut found: Vec<String> = stderr
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim_end().strip_prefix("warning: ")?;
+            let (package, message) = rest.split_once(": ")?;
+            let (name, version) = package.split_once('@')?;
+            let is_package = !name.contains(char::is_whitespace) && version.starts_with(|c: char| c.is_ascii_digit());
+            is_package.then(|| format!("build script of {package}: {message}"))
+        })
+        .collect();
+    if found.len() > MAX {
+        let more = found.len() - MAX;
+        found.truncate(MAX);
+        found.push(format!("(+{more} more build script warnings)"));
+    }
+    found
+}
+
+/// Cargo stops at the first test program that fails: say so when others were built but not run.
+fn skipped_test_targets(stdout: &str, stderr: &str) -> Option<String> {
+    let built = stdout
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["reason"] == "compiler-artifact" && v["profile"]["test"] == true && v["executable"].is_string())
+        .count();
+    let ran = stderr
+        .lines()
+        .filter(|l| l.trim_start().starts_with("Running "))
+        .count();
+    (ran > 0 && built > ran).then(|| {
+        format!(
+            "cargo stopped at the first failing test program: {} more (and any doctests) did not run; pass extra_args [\"--no-fail-fast\"] to run all",
+            built - ran
+        )
+    })
+}
+
 /// Run Cargo with isolated Anvil environment and structured diagnostic parsing.
 pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) -> Result<ToolchainRunReport, String> {
     check_cargo_workspace(&req.workspace, &req.extra_args)?;
@@ -266,7 +308,7 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
         );
     }
     let mut tests = if req.action == "test" {
-        parse_libtest(&clean_stdout)
+        parse_libtest(&clean_stdout, &out.stderr)
     } else {
         None
     };
@@ -276,6 +318,11 @@ pub fn run_cargo(layout: &InstallLayout, req: &CargoRequest, ctx: &CallContext) 
                 f.file = Some(absolutize(file, &[&req.workspace]));
             }
         }
+    }
+
+    warnings.extend(build_script_warnings(&out.stderr));
+    if req.action == "test" && !out.success() && !out.timed_out() && !out.cancelled {
+        warnings.extend(skipped_test_targets(&out.stdout, &out.stderr));
     }
 
     let mut parts = RunParts::new(label, "cargo", cargo.source, &req.workspace).captured(&out, req.timeout);

@@ -35,7 +35,7 @@ mod report;
 
 pub use cached_crates::{list_cached_crates, CachedCrate, CachedCratesReport};
 pub use cargo::{run_cargo, CargoRequest};
-pub use cc_build::{run_cc_build, CcBuildRequest, DEFAULT_CC_FLAGS};
+pub use cc_build::{configured_build_type, run_cc_build, CcBuildRequest, DEFAULT_CC_FLAGS};
 pub use ctest::{run_cc_test, CcTestRequest};
 pub use debug::{run_debug, DebugReport, DebugRequest};
 pub use lint::{run_cc_lint_format, CcLintFormatRequest};

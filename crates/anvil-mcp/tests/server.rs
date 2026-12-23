@@ -2136,6 +2136,8 @@ fn real_debug_run_keeps_utf8_program_output() {
     assert!(!err, "{payload}");
     let (payload, _) = call_tool(&registry, "debug_run", json!({ "program": "out.exe" }));
     assert_eq!(payload["exit_status"], 5, "{payload}");
+    assert_eq!(payload["program_output"], "saída é ação", "{payload}");
+    let (payload, _) = call_tool(&registry, "debug_run", json!({ "program": "out.exe", "verbose": true }));
     let transcript = payload["transcript"].as_str().unwrap();
     assert!(transcript.contains("saída é ação"), "{transcript}");
     assert!(
@@ -2143,4 +2145,112 @@ fn real_debug_run_keeps_utf8_program_output() {
         "paths stay intact: {transcript}"
     );
     assert!(!transcript.contains('\u{1b}'), "{transcript}");
+}
+
+/// Undefined behaviour in a test that exits 0 used to be "all tests passed".
+#[test]
+fn real_cc_test_fails_on_undefined_behaviour_and_shows_configure_warnings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().to_path_buf();
+    std::fs::write(
+        ws.join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\nproject(u CXX)\nmessage(WARNING \"feature X disabled\")\nenable_testing()\nadd_executable(u u.cpp)\nadd_test(NAME u COMMAND u)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("u.cpp"),
+        "int main(int argc, char **) { volatile int k = 2147483647; k = k + argc; return 0; }\n",
+    )
+    .unwrap();
+    let Some(registry) = real_registry(
+        "real_cc_test_fails_on_undefined_behaviour_and_shows_configure_warnings",
+        "bin/ctest.exe",
+        &ws,
+        ws.join("sandbox"),
+    ) else {
+        return;
+    };
+    let (payload, err) = call_tool(&registry, "cc_test", json!({ "sanitizers": ["undefined"] }));
+    assert!(err, "{payload}");
+    let message = payload["tests"]["failures"][0]["message"].as_str().unwrap();
+    assert!(message.contains("signed integer overflow"), "{payload}");
+
+    let args = json!({ "build_type": "Release", "extra_args": ["-DTYPO=ON"] });
+    let (payload, err) = call_tool(&registry, "cc_build", args);
+    assert!(!err, "{payload}");
+    let text = payload["diagnostics"].to_string();
+    assert!(
+        text.contains("feature X disabled") && text.contains("TYPO"),
+        "{payload}"
+    );
+    assert!(!text.contains("CMAKE_"), "only the caller's variables: {payload}");
+    let (payload, err) = call_tool(&registry, "cc_build", json!({}));
+    assert!(!err, "{payload}");
+    let cache = std::fs::read_to_string(ws.join("build/CMakeCache.txt")).unwrap();
+    assert!(cache.contains("CMAKE_BUILD_TYPE:STRING=Release"), "build type is kept");
+}
+
+#[test]
+fn real_cc_build_compiles_c_files_as_c_next_to_cpp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().to_path_buf();
+    std::fs::write(
+        ws.join("a.cpp"),
+        "extern \"C\" int f(void);\nint main() { return f(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("b.c"),
+        "#include <stdlib.h>\nint f(void) { int *p = malloc(4); free(p); return 7; }\n",
+    )
+    .unwrap();
+    let Some(registry) = real_registry(
+        "real_cc_build_compiles_c_files_as_c_next_to_cpp",
+        "bin/clang.exe",
+        &ws,
+        ws.join("sandbox"),
+    ) else {
+        return;
+    };
+    let args = json!({ "files": ["a.cpp", "b.c"], "output": "m.exe", "extra_args": ["-std=c++23"] });
+    let (payload, err) = call_tool(&registry, "cc_build", args);
+    assert!(!err, "{payload}");
+    let (payload, _) = call_tool(&registry, "run_program", json!({ "program": "m.exe" }));
+    assert_eq!(payload["exit_code"], 7, "{payload}");
+}
+
+#[test]
+fn real_debug_run_finds_the_user_frame_of_an_assert() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().to_path_buf();
+    std::fs::write(
+        ws.join("ab.c"),
+        "#include <assert.h>\nint main(void) {\n    int c = 5;\n    assert(c == 99);\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let Some(registry) = real_registry(
+        "real_debug_run_finds_the_user_frame_of_an_assert",
+        "bin/lldb.exe",
+        &ws,
+        ws.join("sandbox"),
+    ) else {
+        return;
+    };
+    let (payload, err) = call_tool(&registry, "cc_build", json!({ "file": "ab.c" }));
+    assert!(!err, "{payload}");
+    let (payload, _) = call_tool(&registry, "debug_run", json!({ "program": "ab.exe" }));
+    assert_eq!(payload["state"], "crashed", "{payload}");
+    assert!(
+        payload["summary"].as_str().unwrap().contains("in main (ab.c:4)"),
+        "{payload}"
+    );
+    assert_eq!(payload["variables"], json!(["(int) c = 5"]), "{payload}");
+    assert!(
+        payload["program_output"].as_str().unwrap().contains("c == 99"),
+        "{payload}"
+    );
+
+    let args = json!({ "program": "ab.exe", "breakpoints": ["ab.c:4"], "commands": ["next"] });
+    let (payload, _) = call_tool(&registry, "debug_run", args);
+    assert_eq!(payload["state"], "breakpoint", "{payload}");
 }

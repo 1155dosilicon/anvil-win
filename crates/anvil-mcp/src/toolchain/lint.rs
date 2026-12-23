@@ -60,7 +60,14 @@ pub fn run_cc_lint_format(
         ("clang-format", "check") => args.extend(["--dry-run".into(), "--Werror".into()]),
         ("clang-tidy", mode @ ("fix" | "check")) => {
             match &req.build_dir {
-                Some(bd) => args.extend(["-p".into(), bd.clone()]),
+                Some(bd) => {
+                    if !req.workspace.join(bd).join("compile_commands.json").is_file() {
+                        return Err(format!(
+                            "no compile_commands.json in build_dir {bd} (run cc_build first, or omit `build_dir` to find it automatically)"
+                        ));
+                    }
+                    args.extend(["-p".into(), bd.clone()])
+                }
                 None => {
                     if let Some(bd) = abs_files.first().and_then(|f| find_build_dir(f)) {
                         args.extend(["-p".into(), bd.display().to_string()]);

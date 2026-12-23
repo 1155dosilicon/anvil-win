@@ -101,6 +101,18 @@ pub fn run_program(
     Ok(report)
 }
 
+/// The DLLs `program` needs and Windows cannot find, with how to fix it.
+pub(super) fn missing_dll_message(
+    layout: &InstallLayout,
+    program: &Path,
+    cwd: &Path,
+    anvil_env: bool,
+) -> Option<String> {
+    let path = child_path(layout, anvil_env);
+    let missing = missing_dlls(program, &dll_search_dirs(program, cwd, path.as_deref()));
+    (!missing.is_empty()).then(|| describe_missing(layout, &missing, anvil_env))
+}
+
 /// `PATH` a child process gets: the Anvil environment's, or the server's own with
 /// Anvil's `toolchains/` directories stripped (so `anvil_env: false` catches missing
 /// toolchain DLLs even when the server inherited an `anvil env` shell).

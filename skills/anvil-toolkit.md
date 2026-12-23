@@ -29,7 +29,9 @@ Visual Studio Build Tools) with shims in `ANVIL_HOME\bin` and an MCP server
   `clippy_fix`, `clean` and `cached_crates` (search the offline cache by `package`);
   `debug_run` accepts
   `stdin`, conditional/ignore-count breakpoints (`file:line ignore N if expr`)
-  and reports `unresolved_breakpoints`. Check `tools/list` for exact parameters:
+  and reports `state`, `program_output` and `unresolved_breakpoints`. Counts are
+  always real totals; `errors_omitted`/`warnings_omitted` say how many are not listed.
+  A fix without `file` applies to its diagnostic's file. Check `tools/list` for exact parameters:
   an undeclared name (e.g. `path` for `workspace`) is rejected with the valid
   names, values are checked against schema types/enums/minimums (out-of-range
   `timeout_secs`/`wait_ms` are clamped with a warning), and a missing

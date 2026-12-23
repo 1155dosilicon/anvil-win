@@ -99,9 +99,9 @@ struct DiagStore {
     /// Highest flycheck generation triggered by a `didSave` across any thread,
     /// so concurrent `diagnostics` calls wait for an in-flight save even before `$/progress begin`.
     flycheck_expected: u64,
-    /// `seq` at the time the latest flycheck began, used to detect whether a
-    /// `publishDiagnostics` for that run has already arrived or is still flushing.
-    flycheck_begin_seq: u64,
+    /// Arrival of the last `publishDiagnostics` for any file: rust-analyzer publishes the results of
+    /// one check in several rounds, the last ones after the check's `$/progress` `end`.
+    last_publish: Option<Instant>,
     /// Non-flycheck `$/progress` runs that began so far (clangd: background index).
     progress_begins: u64,
     /// Set by `reader_loop` on EOF / broken pipe so waiters wake and fail fast.
@@ -112,6 +112,9 @@ const MAX_STDERR_TAIL_BYTES: usize = 4096;
 
 /// See `DiagStore::flycheck_last_event`.
 const FLYCHECK_IDLE: Duration = Duration::from_secs(2);
+
+/// Silence after a finished flycheck that means every result has been published.
+const PUBLISH_QUIET: Duration = Duration::from_millis(300);
 
 struct SharedState {
     pending: Mutex<HashMap<i64, Sender<Result<Value>>>>,
@@ -859,7 +862,6 @@ impl LspClient {
 
         // Wait up to `wait` for fresh diagnostics (and flycheck completion on rust-analyzer).
         let deadline = Instant::now() + wait;
-        let mut flycheck_settle_deadline: Option<Instant> = None;
         let mut store = self.shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if is_cancelled(cancel) {
@@ -885,30 +887,27 @@ impl LspClient {
                     });
                 }
                 if server_ready && store.flycheck_completed >= target_flycheck && store.flycheck_active == 0 {
-                    let cur_seq = store.by_uri.get(&key).map(|(s, _, _)| *s).unwrap_or(0);
-                    // rust-analyzer may flush the final `publishDiagnostics` (especially when
-                    // clearing diagnostics to `[]`) right after sending `$/progress` `end`.
-                    // If a publish for this flycheck run has already arrived (or the doc was
-                    // unchanged), return immediately; otherwise give it a brief settle window.
-                    let already_flushed = !needs_fresh || cur_seq > store.flycheck_begin_seq;
-                    let settle_until = *flycheck_settle_deadline
-                        .get_or_insert_with(|| (Instant::now() + Duration::from_millis(250)).min(deadline));
-                    if already_flushed || Instant::now() >= settle_until {
+                    // A publish for this run does not mean it was the last one: wait for a quiet
+                    // period since the latest publish or progress event of any file.
+                    let last = store.last_publish.max(store.flycheck_last_event);
+                    let quiet_at = last.map_or_else(Instant::now, |t| t + PUBLISH_QUIET);
+                    let now = Instant::now();
+                    if now >= quiet_at {
                         return Ok(DiagnosticsResult {
                             items: items_of(&store, &key),
                             complete: true,
                         });
                     }
-                    let wait_for = settle_until
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(100));
-                    let (guard, _) = self
-                        .shared
-                        .diag_cv
-                        .wait_timeout(store, wait_for)
-                        .unwrap_or_else(|e| e.into_inner());
-                    store = guard;
-                    continue;
+                    if now < deadline {
+                        let wait_for = quiet_at.min(deadline).saturating_duration_since(now);
+                        let (guard, _) = self
+                            .shared
+                            .diag_cv
+                            .wait_timeout(store, wait_for)
+                            .unwrap_or_else(|e| e.into_inner());
+                        store = guard;
+                        continue;
+                    }
                 }
             } else if let Some((seq, pub_ver, items)) = store.by_uri.get(&key) {
                 let fresh = match reopened_version {
@@ -1714,6 +1713,7 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, outbox: mpsc::Sende
                         let mut store = shared.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
                         store.seq += 1;
                         let seq = store.seq;
+                        store.last_publish = Some(Instant::now());
                         store.by_uri.insert(key.clone(), (seq, pub_ver, items));
                         store.raw_by_uri.insert(key, raw);
                         shared.diag_cv.notify_all();
@@ -1765,7 +1765,6 @@ fn reader_loop<R: Read>(stdout: R, shared: Arc<SharedState>, outbox: mpsc::Sende
                                 "begin" => {
                                     store.flycheck_tokens.insert(token.clone());
                                     store.flycheck_active = store.flycheck_tokens.len();
-                                    store.flycheck_begin_seq = store.seq;
                                     store.flycheck_last_event = Some(Instant::now());
                                 }
                                 "end" => {

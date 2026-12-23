@@ -6,8 +6,9 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
-/// Upper bound of diagnostics kept per run (the first ones matter most).
-pub const MAX_DIAGNOSTICS: usize = 60;
+/// Upper bound of diagnostics parsed per run. High on purpose: `finish_report` counts them before it
+/// shortens the list, so `error_count`/`warning_count` are the real totals.
+pub const MAX_DIAGNOSTICS: usize = 5_000;
 const MAX_NOTES: usize = 8;
 const MAX_FAILURE_MESSAGE: usize = 1_500;
 /// Longest line kept when a failure message is over [`MAX_FAILURE_MESSAGE`].
@@ -15,6 +16,10 @@ const MAX_FAILURE_LINE: usize = 300;
 /// Longer backtraces are reduced to their first and last [`BACKTRACE_EDGE`] frames.
 const MAX_BACKTRACE: usize = 40;
 const BACKTRACE_EDGE: usize = 12;
+/// `frame variable` lines kept by [`LldbOutcome::shorten_variables`].
+const MAX_VARIABLE_LINES: usize = 60;
+/// Printed by the LLDB script that selects the first frame with source on disk.
+pub const LLDB_FRAME_MARKER: &str = "anvil-frame ";
 
 /// Push a diagnostic while deduplicating and ensuring errors are never dropped
 /// just because `MAX_DIAGNOSTICS` was already filled by warnings.
@@ -42,6 +47,8 @@ fn push_diagnostic(out: &mut Vec<CompilerDiagnostic>, diag: CompilerDiagnostic) 
 /// `line == end_line && col == end_col`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Fix {
+    /// Empty (and left out) when it is the diagnostic's own file, as it nearly always is.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub file: String,
     pub line: u32,
     pub col: u32,
@@ -74,6 +81,10 @@ pub struct CompilerDiagnostic {
     /// Label of the primary span (rustc), e.g. "expected `String`, found `i32`".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// `file:line:col` in the user's code whose template instantiation led to this error
+    /// inside a toolchain header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instantiated_from: Option<String>,
     /// `help:` / `note:` lines attached to this diagnostic.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -94,6 +105,7 @@ impl CompilerDiagnostic {
             code: None,
             message: message.into(),
             label: None,
+            instantiated_from: None,
             notes: Vec::new(),
             fixes: Vec::new(),
         }
@@ -578,6 +590,16 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
                             _ => String::new(),
                         };
                         let note = format!("note: {}{loc}", d.message);
+                        // Before the cap on notes, which can cut off the user's own frame.
+                        if d.message.ends_with("requested here") && out[idx].instantiated_from.is_none() {
+                            if let (Some(f), Some(l)) = (&d.file, d.line) {
+                                if !is_toolchain_header(f) && out[idx].file.as_deref().is_some_and(is_toolchain_header)
+                                {
+                                    let col = d.col.map(|c| format!(":{c}")).unwrap_or_default();
+                                    out[idx].instantiated_from = Some(format!("{}:{l}{col}", native_path(f)));
+                                }
+                            }
+                        }
                         if is_analyzer(&out[idx]) {
                             // The whole path first; `trim_analyzer_notes` picks what stays.
                             if !out[idx].notes.contains(&note) {
@@ -610,6 +632,7 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
     if out.iter().any(|d| d.code.as_deref() == Some("linker")) {
         out.retain(|d| !(d.code.as_deref() == Some("driver") && d.message.starts_with("linker command failed")));
     }
+    inherit_instantiation_origin(&mut out);
     for d in &mut out {
         if is_analyzer(d) {
             trim_analyzer_notes(&mut d.notes);
@@ -635,6 +658,90 @@ pub fn parse_clang_diagnostics(raw: &str) -> Vec<CompilerDiagnostic> {
         }
     }
     out
+}
+
+/// True for headers that ship with a toolchain (libc++, mingw-w64, Clang's own): never the place to fix.
+pub fn is_toolchain_header(path: &str) -> bool {
+    let p = native_path(path).to_ascii_lowercase();
+    [
+        "\\include\\c++\\",
+        "\\toolchains\\llvm\\",
+        "\\x86_64-w64-mingw32\\include\\",
+        "\\lib\\clang\\",
+    ]
+    .iter()
+    .any(|dir| p.contains(dir))
+}
+
+/// Clang prints the instantiation stack only when it changes, so an error inside a header without
+/// one belongs to the same user line as the error before it.
+fn inherit_instantiation_origin(diags: &mut [CompilerDiagnostic]) {
+    let mut origin: Option<String> = None;
+    for d in diags.iter_mut().filter(|d| d.level == "error") {
+        if !d.file.as_deref().is_some_and(is_toolchain_header) {
+            origin = None;
+        } else if d.instantiated_from.is_some() {
+            origin.clone_from(&d.instantiated_from);
+        } else {
+            d.instantiated_from.clone_from(&origin);
+        }
+    }
+}
+
+/// Shorten template error storms: one missing `operator<` in `std::sort` gives ~20 errors inside
+/// libc++. Keeps the first error per user line and drops notes that only list toolchain internals.
+/// Returns how many errors were left out.
+pub fn compact_template_errors(diags: &mut Vec<CompilerDiagnostic>) -> usize {
+    const MAX_CANDIDATES: usize = 2;
+    let mut seen: Vec<String> = Vec::new();
+    let mut omitted = 0;
+    diags.retain(|d| {
+        let Some(origin) = d.instantiated_from.as_ref().filter(|_| d.level == "error") else {
+            return true;
+        };
+        if seen.contains(origin) {
+            omitted += 1;
+            return false;
+        }
+        seen.push(origin.clone());
+        true
+    });
+    for d in diags.iter_mut() {
+        let in_header = d.file.as_deref().is_some_and(is_toolchain_header);
+        let mut candidates = 0;
+        let mut dropped = 0;
+        d.notes.retain(|n| {
+            // `(line:col)` without a path is the diagnostic's own file.
+            let internal = is_toolchain_header(n) || (in_header && !n.contains(":\\"));
+            let keep = if !internal {
+                true
+            } else if n.contains("requested here") {
+                false
+            } else if n.starts_with("note: candidate ") {
+                candidates += 1;
+                candidates <= MAX_CANDIDATES
+            } else {
+                true
+            };
+            dropped += usize::from(!keep);
+            keep
+        });
+        if dropped > 0 {
+            d.notes
+                .push(format!("({dropped} notes about toolchain internals omitted)"));
+        }
+        // Like clangd: report it at the user's line and keep the header as a note.
+        if let Some((file, line, col)) = d.instantiated_from.take().as_deref().and_then(split_location) {
+            if let (Some(header), Some(l)) = (&d.file, d.line) {
+                d.notes.insert(0, format!("note: error is inside {header}:{l}"));
+            }
+            d.file = Some(file);
+            d.line = Some(line);
+            d.col = col;
+            d.message = format!("in template: {}", d.message);
+        }
+    }
+    omitted
 }
 
 fn is_analyzer(d: &CompilerDiagnostic) -> bool {
@@ -870,6 +977,8 @@ pub fn is_output_locked_message(lower: &str) -> bool {
         || lower.contains("failed to open")
         || lower.contains("cannot open ")
         || lower.contains("failed to remove file")
+        // lld 22+
+        || lower.contains("failed to write output")
         || lower.contains("lnk1104");
     let access_err = lower.contains("permission denied")
         || lower.contains("access is denied")
@@ -903,8 +1012,18 @@ pub struct TestSummary {
     pub passed: u32,
     pub failed: u32,
     pub ignored: u32,
+    /// Tests skipped by the name filter.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub filtered_out: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<TestFailure>,
+    /// A failure has no message here, so the raw output must not be left out.
+    #[serde(skip)]
+    pub unexplained: bool,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -1003,8 +1122,90 @@ fn split_location(loc: &str) -> Option<(String, u32, Option<u32>)> {
     }
 }
 
-/// Parse libtest's human output (all test binaries of a `cargo test` run).
-pub fn parse_libtest(stdout: &str) -> Option<TestSummary> {
+/// Fill `failure` from the lines of a panic (`thread 'x' panicked at src\main.rs:8:30:` + message);
+/// lines before the panic are what the test printed.
+fn apply_panic(failure: &mut TestFailure, body: &[&str]) {
+    let panic_idx = body.iter().position(|l| l.contains("panicked at "));
+    let mut msg_lines: Vec<&str> = Vec::new();
+    if let Some(pi) = panic_idx {
+        let printed = clip_failure(&body[..pi].join("\n"));
+        if !printed.is_empty() {
+            failure.output = Some(printed);
+        }
+        let after = body[pi].split_once("panicked at ").map(|(_, r)| r).unwrap_or("");
+        // 1.73+: `panicked at src\main.rs:8:30:` + message lines.
+        // Older: `panicked at 'msg', src/main.rs:8:30`.
+        if let Some(stripped) = after.strip_prefix('\'') {
+            if let Some((msg, loc)) = stripped.rsplit_once("', ") {
+                msg_lines.push(msg);
+                if let Some((f, l, c)) = split_location(loc) {
+                    failure.file = Some(f);
+                    failure.line = Some(l);
+                    failure.col = c;
+                }
+            }
+        } else if let Some((f, l, c)) = split_location(after) {
+            failure.file = Some(f);
+            failure.line = Some(l);
+            failure.col = c;
+        }
+        for l in &body[pi + 1..] {
+            if l.starts_with("note: run with `RUST_BACKTRACE") || l.starts_with("stack backtrace:") {
+                break;
+            }
+            // `#[should_panic(expected)]` explains itself after the panic.
+            msg_lines.push(l);
+        }
+        let rest = body[pi + 1..]
+            .iter()
+            .skip_while(|l| !l.starts_with("note: panic did not contain expected string"));
+        for l in rest {
+            if !msg_lines.contains(l) {
+                msg_lines.push(l);
+            }
+        }
+    } else {
+        msg_lines.extend(body.iter().copied());
+    }
+    failure.message = clip_failure(&msg_lines.join("\n"));
+}
+
+/// Panics printed directly to stderr (`--nocapture`): thread name and its lines.
+fn stderr_panics(stderr: &str) -> Vec<(String, Vec<&str>)> {
+    let mut out: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut open = false;
+    for line in stderr.lines().map(|l| l.trim_end_matches('\r')) {
+        let thread = line
+            .strip_prefix("thread '")
+            .filter(|_| line.contains(" panicked at "))
+            .and_then(|r| r.split_once('\''));
+        if let Some((name, _)) = thread {
+            out.push((name.to_string(), vec![line]));
+            open = true;
+        } else if line.starts_with("note: run with `RUST_BACKTRACE")
+            || line.starts_with("stack backtrace:")
+            || line.starts_with("error: test failed")
+        {
+            open = false;
+        } else if let Some((_, lines)) = out.last_mut().filter(|_| open) {
+            lines.push(line);
+        }
+    }
+    out
+}
+
+/// Test name without the mode libtest adds to the status line only.
+fn libtest_name(raw: &str) -> &str {
+    let name = raw.trim();
+    [" - should panic", " - compile fail", " - compile"]
+        .iter()
+        .find_map(|mode| name.strip_suffix(mode))
+        .unwrap_or(name)
+}
+
+/// Parse libtest's human output (all test binaries of a `cargo test` run). `stderr` is where
+/// panics go with `--nocapture`.
+pub fn parse_libtest(stdout: &str, stderr: &str) -> Option<TestSummary> {
     let lines: Vec<&str> = stdout.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut summary = TestSummary::default();
     let (mut line_pass, mut line_fail, mut line_ignored) = (0u32, 0u32, 0u32);
@@ -1012,6 +1213,8 @@ pub fn parse_libtest(stdout: &str) -> Option<TestSummary> {
     let mut saw_any = false;
     let mut failed_names: Vec<String> = Vec::new();
     let mut blocks: Vec<(String, Vec<&str>)> = Vec::new();
+    // Failures of the current test binary (names can repeat across binaries).
+    let mut section_start = 0;
 
     let mut i = 0;
     while i < lines.len() {
@@ -1022,6 +1225,19 @@ pub fn parse_libtest(stdout: &str) -> Option<TestSummary> {
             summary.passed += count_before(rest, " passed").unwrap_or(0);
             summary.failed += count_before(rest, " failed").unwrap_or(0);
             summary.ignored += count_before(rest, " ignored").unwrap_or(0);
+            summary.filtered_out += count_before(rest, " filtered out").unwrap_or(0);
+            section_start = failed_names.len();
+            continue;
+        }
+        if line == "failures:" {
+            // The closing list of names: with `--nocapture` the test's own output splits its status
+            // line, so this is the only complete source.
+            while let Some(name) = lines.get(i).and_then(|l| l.strip_prefix("    ")) {
+                i += 1;
+                if !name.starts_with(' ') && !failed_names[section_start..].iter().any(|n| n == name) {
+                    failed_names.push(name.to_string());
+                }
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("test ") {
@@ -1032,7 +1248,7 @@ pub fn parse_libtest(stdout: &str) -> Option<TestSummary> {
                     line_pass += 1;
                 } else if status.starts_with("FAILED") {
                     line_fail += 1;
-                    failed_names.push(name.trim().to_string());
+                    failed_names.push(libtest_name(name).to_string());
                 } else if status.starts_with("ignored") {
                     line_ignored += 1;
                 }
@@ -1060,59 +1276,42 @@ pub fn parse_libtest(stdout: &str) -> Option<TestSummary> {
         summary.failed = line_fail;
         summary.ignored = line_ignored;
     }
+    let panics = stderr_panics(stderr);
+    let blank = |name: &str| TestFailure {
+        name: name.to_string(),
+        message: String::new(),
+        file: None,
+        line: None,
+        col: None,
+        output: None,
+    };
     for name in failed_names {
-        let body = blocks
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, b)| b.as_slice())
-            .unwrap_or(&[]);
-        let mut failure = TestFailure {
-            name: name.clone(),
-            message: String::new(),
-            file: None,
-            line: None,
-            col: None,
-            output: None,
-        };
-        let panic_idx = body.iter().position(|l| l.contains("panicked at "));
-        let mut msg_lines: Vec<&str> = Vec::new();
-        if let Some(pi) = panic_idx {
-            let printed = clip_failure(&body[..pi].join("\n"));
-            if !printed.is_empty() {
-                failure.output = Some(printed);
-            }
-            let after = body[pi].split_once("panicked at ").map(|(_, r)| r).unwrap_or("");
-            // 1.73+: `panicked at src\main.rs:8:30:` + message lines.
-            // Older: `panicked at 'msg', src/main.rs:8:30`.
-            if let Some(stripped) = after.strip_prefix('\'') {
-                if let Some((msg, loc)) = stripped.rsplit_once("', ") {
-                    msg_lines.push(msg);
-                    if let Some((f, l, c)) = split_location(loc) {
-                        failure.file = Some(f);
-                        failure.line = Some(l);
-                        failure.col = c;
-                    }
-                }
-            } else if let Some((f, l, c)) = split_location(after) {
-                failure.file = Some(f);
-                failure.line = Some(l);
-                failure.col = c;
-            }
-            for l in &body[pi + 1..] {
-                if l.starts_with("note: run with `RUST_BACKTRACE") || l.starts_with("stack backtrace:") {
-                    break;
-                }
-                msg_lines.push(l);
-            }
-        } else {
-            msg_lines.extend(body.iter().copied());
+        let mut failure = blank(&name);
+        if let Some((_, body)) = blocks.iter().find(|(n, _)| *n == name) {
+            apply_panic(&mut failure, body);
         }
-        failure.message = clip_failure(&msg_lines.join("\n"));
         if failure.message.is_empty() {
-            failure.message = "test failed (no output captured)".into();
+            if let Some((_, body)) = panics.iter().find(|(n, _)| *n == name) {
+                apply_panic(&mut failure, body);
+            }
         }
         summary.failures.push(failure);
     }
+    // `--test-threads=1` runs tests on the main thread, in order: match panics to failures only when
+    // there is exactly one for each (a passing `#[should_panic]` test prints one too).
+    let on_main: Vec<_> = panics.iter().filter(|(n, _)| n == "main").collect();
+    let silent = summary.failures.iter().filter(|f| f.message.is_empty()).count();
+    if silent == on_main.len() {
+        let missing = summary.failures.iter_mut().filter(|f| f.message.is_empty());
+        for (failure, (_, body)) in missing.zip(on_main) {
+            apply_panic(failure, body);
+        }
+    }
+    for failure in summary.failures.iter_mut().filter(|f| f.message.is_empty()) {
+        failure.message = "test failed (no output captured)".into();
+        summary.unexplained = true;
+    }
+    summary.unexplained |= summary.failed as usize > summary.failures.len();
     Some(summary)
 }
 
@@ -1216,6 +1415,7 @@ pub fn describe_crash(code: i32) -> Option<String> {
         0xC000_0374 => "heap corruption",
         0x8000_0003 => "breakpoint / assertion trap (__debugbreak, __builtin_trap)",
         0xC000_0602 => "unknown C++ exception / fail-fast",
+        0x2047_4343 => "uncaught C++ exception",
         _ => return None,
     };
     Some(format!("{what} (0x{status:08X})"))
@@ -1417,8 +1617,21 @@ pub struct LldbOutcome {
     /// Middle frames dropped by [`LldbOutcome::shorten_backtrace`] (`index` shows the gap).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frames_omitted: Option<usize>,
+    /// Frame `variables` belong to, when it is not frame 0: the first one with source on disk
+    /// (a crash inside `abort`, `throw` or a panic stops in runtime code).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variables_frame: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
+    /// Lines left out of `variables`; every local keeps at least its first line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variables_omitted: Option<usize>,
+    /// Index in `variables` where each local starts.
+    #[serde(skip)]
+    pub variable_starts: Vec<usize>,
+    /// Breakpoint conditions LLDB could not evaluate: it stops there as if there were none.
+    #[serde(skip)]
+    pub bad_conditions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unresolved_breakpoints: Vec<String>,
 }
@@ -1432,6 +1645,28 @@ impl LldbOutcome {
             self.backtrace.drain(BACKTRACE_EDGE..BACKTRACE_EDGE + omitted);
             self.frames_omitted = Some(omitted);
         }
+    }
+
+    /// Shorten big locals one by one, so a huge array never hides the variables after it.
+    pub fn shorten_variables(&mut self) {
+        let total = self.variables.len();
+        if total <= MAX_VARIABLE_LINES || self.variable_starts.is_empty() {
+            return;
+        }
+        let per_local = (MAX_VARIABLE_LINES / self.variable_starts.len()).max(1);
+        let mut kept = Vec::new();
+        let mut omitted = 0;
+        for (i, &start) in self.variable_starts.iter().enumerate() {
+            let end = self.variable_starts.get(i + 1).copied().unwrap_or(total);
+            let shown = (end - start).min(per_local);
+            kept.extend_from_slice(&self.variables[start..start + shown]);
+            if shown < end - start {
+                omitted += end - start - shown;
+                kept.push(format!("… ({} more lines)", end - start - shown));
+            }
+        }
+        self.variables = kept;
+        self.variables_omitted = Some(omitted);
     }
 }
 
@@ -1532,13 +1767,38 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
     let lines: Vec<&str> = transcript.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut frames: Vec<Frame> = Vec::new();
     let mut in_vars = false;
+    // Echo of Anvil's own frame-selection script: LLDB prints the selected frame again.
+    let mut in_script = false;
+    // Lines that explain a bad condition arrive in the middle of whatever is being printed.
+    let mut in_condition_error = false;
+    let mut in_string = false;
     let mut last_bp_spec: Option<String> = None;
     // Breakpoints LLDB reported as pending (`Breakpoint N: no locations`) and ones that later resolved.
     let mut pending_ids: Vec<(u32, String)> = Vec::new();
     let mut resolved_ids: Vec<u32> = Vec::new();
     for line in &lines {
         let t = line.trim();
+        if let Some((_, detail)) = t.split_once("error evaluating condition of breakpoint ") {
+            out.bad_conditions.push(detail.to_string());
+            in_condition_error = true;
+            continue;
+        }
+        if in_condition_error {
+            // `error: <user expression>:1:1: use of undeclared identifier 'x'`, `1 | x == 1`, `| ^`
+            if t.is_empty() || t == "(lldb)" || t.starts_with("error: ") || t.starts_with('|') || t.contains(" | ") {
+                continue;
+            }
+            in_condition_error = false;
+        }
+        if in_script && !t.starts_with("(lldb) ") {
+            if let Some(n) = t.strip_prefix(LLDB_FRAME_MARKER).and_then(|n| n.parse().ok()) {
+                out.variables_frame = Some(n).filter(|n| *n > 0);
+            }
+            continue;
+        }
         if t.starts_with("(lldb) ") {
+            in_script = t.starts_with("(lldb) script ");
+            in_string = false;
             if t.starts_with("(lldb) breakpoint set ") {
                 last_bp_spec = Some(extract_lldb_bp_spec(t));
             } else {
@@ -1547,6 +1807,7 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
             in_vars = t == "(lldb) frame variable" || t.starts_with("(lldb) frame variable ");
             if in_vars {
                 out.variables.clear();
+                out.variable_starts.clear();
             }
             continue;
         }
@@ -1592,7 +1853,18 @@ pub fn parse_lldb(transcript: &str) -> LldbOutcome {
             frames.push(frame);
             continue;
         }
-        if in_vars && !t.is_empty() && out.variables.len() < 40 {
+        // Rust strings: `s = "abc" {` and then one line per byte, which the value already shows.
+        if in_string {
+            in_string = t != "}";
+            continue;
+        }
+        if in_vars && !t.is_empty() {
+            let string = t.strip_suffix(" {").filter(|v| v.ends_with('"') && v.contains(" = \""));
+            in_string = string.is_some();
+            let t = string.unwrap_or(t);
+            if line.starts_with('(') {
+                out.variable_starts.push(out.variables.len());
+            }
             out.variables.push(t.to_string());
         }
     }
@@ -1615,6 +1887,80 @@ fn lldb_bp_number(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_errors_are_reported_once_at_the_user_line() {
+        let hdr = "C:\\a\\toolchains\\llvm\\include\\c++\\v1\\__algorithm";
+        let raw = format!(
+            concat!(
+                "{h}\\comp.h:42:18: error: invalid operands to binary expression ('const N' and 'const N')\n",
+                "{h}\\sort.h:49:39: note: in instantiation of function template specialization 'x' requested here\n",
+                "C:\\p\\main.cpp:6:49: note: in instantiation of function template specialization 'std::sort' requested here\n",
+                "{h}\\sort.h:777:9: error: no matching function for call to '__sort3'\n",
+                "{h}\\sort.h:101:1: note: candidate template ignored: a\n",
+                "C:\\p\\main.cpp:9:1: error: use of undeclared identifier 'y'\n",
+            ),
+            h = hdr
+        );
+        let mut diags = parse_clang_diagnostics(&raw);
+        assert_eq!(diags.len(), 3);
+        assert_eq!(compact_template_errors(&mut diags), 1);
+        assert_eq!(diags.len(), 2);
+        let d = &diags[0];
+        assert_eq!(
+            (d.file.as_deref(), d.line, d.col),
+            (Some("C:\\p\\main.cpp"), Some(6), Some(49))
+        );
+        assert!(d.message.starts_with("in template: invalid operands"), "{d:?}");
+        assert!(d.notes[0].ends_with("comp.h:42"), "{d:?}");
+        assert!(!d.notes.iter().any(|n| n.contains("sort.h")), "{d:?}");
+        assert_eq!(diags[1].line, Some(9));
+    }
+
+    #[test]
+    fn libtest_failures_keep_their_reason_with_nocapture_and_should_panic() {
+        let stdout = concat!(
+            "running 1 test\ntest tests::bad ... debug line\nFAILED\n\nfailures:\n\nfailures:\n    tests::bad\n\n",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s\n",
+        );
+        let stderr = "\nthread 'main' (77) panicked at src\\lib.rs:45:44:\nassertion failed: x\nnote: run with `RUST_BACKTRACE=1`\nerror: test failed\n";
+        let s = parse_libtest(stdout, stderr).unwrap();
+        assert_eq!((s.failed, s.filtered_out, s.unexplained), (1, 4, false));
+        assert_eq!(
+            (s.failures[0].name.as_str(), s.failures[0].line),
+            ("tests::bad", Some(45))
+        );
+        assert_eq!(s.failures[0].message, "assertion failed: x");
+        assert!(parse_libtest(stdout, "").unwrap().unexplained);
+
+        let panics = concat!(
+            "test tests::wrong - should panic ... FAILED\n\nfailures:\n\n---- tests::wrong stdout ----\n",
+            "thread 'tests::wrong' panicked at src\\lib.rs:50:24:\nabc\nnote: run with `RUST_BACKTRACE=1` environment variable\n",
+            "note: panic did not contain expected string\n      panic message: \"abc\"\n\nfailures:\n    tests::wrong\n\n",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+        let s = parse_libtest(panics, "").unwrap();
+        assert_eq!(s.failures.len(), 1);
+        assert_eq!(s.failures[0].line, Some(50));
+        assert!(
+            s.failures[0].message.contains("did not contain expected string"),
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn a_huge_local_does_not_hide_the_ones_after_it() {
+        let mut t = String::from("(lldb) frame variable\n(int[100]) big = {\n");
+        for i in 0..100 {
+            t.push_str(&format!("  [{i}] = 0\n"));
+        }
+        t.push_str("}\n(int) last = 7\n");
+        let mut o = parse_lldb(&t);
+        o.shorten_variables();
+        assert!(o.variables.len() < 40, "{}", o.variables.len());
+        assert_eq!(o.variables.last().unwrap(), "(int) last = 7");
+        assert!(o.variables_omitted.unwrap() > 60);
+    }
 
     #[test]
     fn parses_cargo_compiler_messages_with_label_help_and_fix() {
@@ -1886,7 +2232,7 @@ mod tests {
             "\n",
             "test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
         );
-        let s = parse_libtest(out).unwrap();
+        let s = parse_libtest(out, "").unwrap();
         assert_eq!((s.passed, s.failed, s.ignored), (1, 1, 1));
         assert_eq!(s.failures.len(), 1);
         let f = &s.failures[0];
@@ -1902,7 +2248,7 @@ mod tests {
         );
         assert!(f.message.contains("right: 5") && !f.message.contains("RUST_BACKTRACE"));
         assert_eq!(f.output.as_deref(), Some("computing 2 + 2"));
-        assert!(parse_libtest("Compiling foo\n").is_none());
+        assert!(parse_libtest("Compiling foo\n", "").is_none());
     }
 
     #[test]

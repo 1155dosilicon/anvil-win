@@ -12,12 +12,18 @@ use serde::Serialize;
 
 use crate::diag::{describe_stop_reason, parse_lldb, strip_ansi, LldbOutcome};
 
-use super::program::resolve_program;
-use super::report::{clean_text, is_false, truncate_tail, VERBOSE_OUTPUT_CHARS};
+use super::program::{missing_dll_message, resolve_program};
+use super::report::{clean_text, is_false, truncate_middle, truncate_tail, VERBOSE_OUTPUT_CHARS};
 use super::{path_fallback_warning, require_tool, CallContext, ToolchainSource};
 
 /// LLDB transcript kept by default.
 const DEBUG_TRANSCRIPT_CHARS: usize = 4_000;
+/// Program output kept next to a crash or panic.
+const DEBUG_OUTPUT_CHARS: usize = 1_500;
+/// Selects the first frame whose source file exists here (skips the CRT, `abort`, Rust's `std`).
+/// `anvil-frame` is [`crate::diag::LLDB_FRAME_MARKER`].
+const SELECT_USER_FRAME: &str = "import os; f=next((x for x in lldb.thread if x.line_entry.IsValid() and os.path.isfile(x.line_entry.file.fullpath or '') and not any(d in x.line_entry.file.fullpath for d in ('rustlib', 'toolchains'))), None); print('anvil-frame %d' % (f.idx if f else 0)); f and lldb.thread.SetSelectedFrame(f.idx)";
+
 pub struct DebugRequest {
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -33,7 +39,9 @@ pub struct DebugRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DebugReport {
+    /// The debug session worked; `state` tells how the program did.
     pub ok: bool,
+    pub state: DebugState,
     pub summary: String,
     pub program: PathBuf,
     #[serde(flatten)]
@@ -45,8 +53,11 @@ pub struct DebugReport {
     #[serde(skip_serializing_if = "is_false")]
     pub cancelled: bool,
     pub duration_ms: u64,
-    /// LLDB transcript (program output included), omitted when structured backtrace/variables
-    /// already cover the stop and no custom `commands` were requested (`verbose: true` includes it).
+    /// What the program printed before it crashed, panicked or exited.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub program_output: String,
+    /// Output of the caller's `commands`; the whole LLDB transcript with `verbose: true` or when
+    /// the program did not run to a stop or an exit.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub transcript: String,
     #[serde(skip_serializing_if = "is_false")]
@@ -84,8 +95,13 @@ fn breakpoint_command(spec: &str) -> String {
     // First try matching `<file>:<line>[ <modifiers>]` by finding `:<digits>` followed by
     // end-of-string or whitespace. This keeps spaces/keywords inside file paths intact.
     let (base_cmd, modifiers) = if let Some((file, line, rest)) = split_file_line_and_rest(spec) {
+        // `file:line:col`, as compilers print it.
+        let (column, rest) = split_column(rest);
         (
-            format!("breakpoint set --file \"{}\" --line {line}", escape_lldb_arg(file)),
+            format!(
+                "breakpoint set --file \"{}\" --line {line}{column}",
+                escape_lldb_arg(file)
+            ),
             rest,
         )
     } else {
@@ -102,6 +118,15 @@ fn breakpoint_command(spec: &str) -> String {
         cmd.push_str(&format!(" --condition \"{}\"", escape_lldb_arg(cond)));
     }
     cmd
+}
+
+/// `:7 if x` → (` --column 7`, `if x`).
+fn split_column(rest: &str) -> (String, &str) {
+    let Some(after) = rest.strip_prefix(':') else {
+        return (String::new(), rest);
+    };
+    let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (format!(" --column {}", &after[..digits]), after[digits..].trim())
 }
 
 /// Split `<file>:<line>[ <rest>]` where `<line>` is a positive integer followed by end or whitespace.
@@ -132,10 +157,16 @@ fn split_file_line_and_rest(spec: &str) -> Option<(&str, u32, &str)> {
             continue;
         }
         let rest = &after[digits_len..];
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        let col_len = rest
+            .strip_prefix(':')
+            .map(|r| r.bytes().take_while(|b| b.is_ascii_digit()).count())
+            .filter(|n| *n > 0)
+            .map_or(0, |n| n + 1);
+        let modifiers = &rest[col_len..];
+        if !modifiers.is_empty() && !modifiers.starts_with(char::is_whitespace) {
             continue;
         }
-        let rest_trimmed = rest.trim();
+        let rest_trimmed = modifiers.trim();
         let valid_rest = rest_trimmed.is_empty()
             || rest_trimmed.starts_with("if ")
             || rest_trimmed.strip_prefix("ignore ").is_some_and(|s| {
@@ -148,7 +179,7 @@ fn split_file_line_and_rest(spec: &str) -> Option<(&str, u32, &str)> {
         }
         if let Ok(line) = after[..digits_len].parse::<u32>() {
             if line >= 1 {
-                return Some((file, line, rest_trimmed));
+                return Some((file, line, rest.trim()));
             }
         }
     }
@@ -195,7 +226,14 @@ fn parse_breakpoint_modifiers(raw: &str) -> (Option<u32>, Option<&str>) {
         }
     }
     if let Some(cond) = s.strip_prefix("if ") {
-        let cond = cond.trim();
+        let mut cond = cond.trim();
+        // Also `if <condition> ignore <N>`: `ignore 2` can never end a C++ or Rust expression.
+        if let Some((before, n)) = cond.rsplit_once(" ignore ") {
+            if let (None, Ok(n)) = (ignore_count, n.trim().parse()) {
+                ignore_count = Some(n);
+                cond = before.trim();
+            }
+        }
         if !cond.is_empty() {
             condition = Some(cond);
         }
@@ -208,20 +246,46 @@ fn sanitize_lldb_raw(s: &str) -> String {
     s.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect()
 }
 
+/// What `run_debug` found out about the program before starting LLDB.
+#[derive(Default)]
+struct DebugSetup {
+    /// File the program reads as stdin.
+    stdin_file: Option<PathBuf>,
+    /// Where the program's stderr goes: through LLDB's console it can show up anywhere after the stop.
+    stderr_file: Option<PathBuf>,
+    /// Rust's own LLDB formatters (`Vec`, `String`, `HashMap`...).
+    rust_formatters: Option<PathBuf>,
+    /// Stop where a Rust panic starts, while its caller is still on the stack.
+    break_on_panic: bool,
+    /// LLDB can run Python: after a crash, inspect the first frame with source on disk.
+    select_user_frame: bool,
+}
+
 /// LLDB batch arguments: optional stdin/env, breakpoints, `run`, then backtrace + locals wherever the
 /// program stopped (breakpoint via `-o`, crash via `-k`).
-fn lldb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>) -> Vec<String> {
+fn lldb_args(req: &DebugRequest, program: &Path, setup: &DebugSetup) -> Vec<String> {
     let mut args = vec!["-b".to_string(), "--no-lldbinit".to_string()];
     let mut one = |flag: &str, cmd: String| {
         args.push(flag.to_string());
         args.push(cmd);
     };
-    if let Some(path) = stdin_file {
+    for (setting, file) in [("input", &setup.stdin_file), ("error", &setup.stderr_file)] {
+        if let Some(path) = file {
+            one(
+                "-o",
+                format!(
+                    "settings set target.{setting}-path {}",
+                    sanitize_lldb_raw(&path.display().to_string())
+                ),
+            );
+        }
+    }
+    if let Some(script) = &setup.rust_formatters {
         one(
             "-o",
             format!(
-                "settings set target.input-path {}",
-                sanitize_lldb_raw(&path.display().to_string())
+                "command script import \"{}\"",
+                escape_lldb_arg(&script.display().to_string())
             ),
         );
     }
@@ -237,18 +301,26 @@ fn lldb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>) -> V
     for bp in &req.breakpoints {
         one("-o", breakpoint_command(bp));
     }
+    if setup.break_on_panic {
+        one("-o", "breakpoint set --name rust_panic".into());
+    }
     one("-o", "run".into());
-    let inspect: Vec<String> = ["thread backtrace".to_string(), "frame variable".to_string()]
-        .into_iter()
-        .chain(req.commands.iter().cloned())
-        .collect();
-    if !req.breakpoints.is_empty() {
-        for c in &inspect {
-            one("-o", c.clone());
+    let inspect = |user_frame: bool| {
+        let mut cmds = vec!["thread backtrace".to_string()];
+        if user_frame {
+            cmds.push(format!("script {SELECT_USER_FRAME}"));
+        }
+        cmds.push("frame variable".into());
+        cmds.extend(req.commands.iter().cloned());
+        cmds
+    };
+    if !req.breakpoints.is_empty() || setup.break_on_panic {
+        for c in inspect(setup.break_on_panic && setup.select_user_frame) {
+            one("-o", c);
         }
     }
-    for c in &inspect {
-        one("-k", c.clone());
+    for c in inspect(setup.select_user_frame) {
+        one("-k", c);
     }
     one("-k", "quit".into());
     args.push("--".into());
@@ -257,46 +329,180 @@ fn lldb_args(req: &DebugRequest, program: &Path, stdin_file: Option<&Path>) -> V
     args
 }
 
-fn debug_summary(o: &LldbOutcome, timed_out: bool, cancelled: bool, timeout: Duration) -> String {
+/// Where execution stood when the structured fields were taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugState {
+    Breakpoint,
+    Crashed,
+    Panicked,
+    /// Any other stop (a step, a watchpoint...).
+    Stopped,
+    Exited,
+    TimedOut,
+    Cancelled,
+    NotLaunched,
+}
+
+fn debug_state(o: &LldbOutcome, panic_breakpoint: bool, timed_out: bool, cancelled: bool) -> DebugState {
     if cancelled {
-        return "debug session cancelled".into();
+        return DebugState::Cancelled;
     }
     if timed_out {
-        return format!(
-            "debug session timed out after {}s (program still running? pass a larger timeout_secs)",
-            timeout.as_secs()
-        );
+        return DebugState::TimedOut;
     }
     if !o.launched {
-        return "lldb could not launch the program; see transcript".into();
+        return DebugState::NotLaunched;
     }
-    let bp_warn = if o.unresolved_breakpoints.is_empty() {
-        String::new()
-    } else {
-        let joined = o
-            .unresolved_breakpoints
-            .iter()
-            .map(|s| s.trim_end_matches('.'))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(" (warning: unresolved breakpoint(s): {joined})")
-    };
-    let top = o.backtrace.iter().find(|f| f.file.is_some()).or(o.backtrace.first());
-    let at = top
+    match o.stop_reason.as_deref() {
+        Some(r) if r.starts_with("breakpoint") && panic_breakpoint => DebugState::Panicked,
+        Some(r) if r.starts_with("breakpoint") => DebugState::Breakpoint,
+        Some(r) if r.starts_with("Exception ") || r.starts_with("signal ") => DebugState::Crashed,
+        Some(_) => DebugState::Stopped,
+        None => DebugState::Exited,
+    }
+}
+
+/// ` in main (main.rs:8)`: the frame `variables` belong to, else the first one with a source line.
+fn stop_location(o: &LldbOutcome) -> String {
+    let user_frame = o
+        .variables_frame
+        .and_then(|n| o.backtrace.iter().find(|f| f.index == n));
+    user_frame
+        .or_else(|| o.backtrace.iter().find(|f| f.file.is_some()))
+        .or(o.backtrace.first())
         .map(|f| match (&f.file, f.line) {
             (Some(file), Some(line)) => format!(" in {} ({file}:{line})", f.function),
             _ => format!(" in {}", f.function),
         })
-        .unwrap_or_default();
-    match (&o.stop_reason, o.exit_status) {
-        (Some(r), _) if r.starts_with("breakpoint") => format!("stopped at {r}{at}{bp_warn}"),
-        (Some(r), _) => {
-            let what = describe_stop_reason(r).map(|d| format!("{d}: ")).unwrap_or_default();
-            format!("crashed: {what}{r}{at}{bp_warn}")
-        }
-        (None, Some(code)) => format!("program exited with status {code} (no crash){bp_warn}"),
-        (None, None) => format!("program finished; see transcript{bp_warn}"),
+        .unwrap_or_default()
+}
+
+fn debug_summary(o: &LldbOutcome, state: DebugState, has_breakpoints: bool, output: &str, timeout: Duration) -> String {
+    let mut notes = Vec::new();
+    if !o.unresolved_breakpoints.is_empty() {
+        let joined: Vec<&str> = o
+            .unresolved_breakpoints
+            .iter()
+            .map(|s| s.trim_end_matches('.'))
+            .collect();
+        notes.push(format!("unresolved breakpoint(s): {}", joined.join(", ")));
     }
+    if let Some(detail) = o.bad_conditions.first() {
+        notes.push(format!(
+            "invalid condition, stopped as if there were none: breakpoint {}",
+            detail.trim_end_matches('.')
+        ));
+    }
+    let at = stop_location(o);
+    let reason = o.stop_reason.as_deref().unwrap_or_default();
+    let text = match state {
+        DebugState::Cancelled => return "debug session cancelled".into(),
+        DebugState::TimedOut => {
+            return format!(
+                "debug session timed out after {}s (program still running or stuck? set a breakpoint, or pass a larger timeout_secs)",
+                timeout.as_secs()
+            )
+        }
+        DebugState::NotLaunched => return "lldb could not launch the program; see transcript".into(),
+        DebugState::Breakpoint => format!("stopped at {reason}{at}"),
+        DebugState::Stopped => format!("stopped ({reason}){at}"),
+        DebugState::Panicked => format!("Rust panic{at}{}", panic_message(output)),
+        DebugState::Crashed => {
+            let what = describe_stop_reason(reason)
+                .map(|d| format!("{d}: "))
+                .unwrap_or_default();
+            // The heap checker reports corruption with a breakpoint exception inside ntdll.
+            let in_ntdll = o
+                .backtrace
+                .first()
+                .and_then(|f| f.module.as_deref())
+                .is_some_and(|m| m.eq_ignore_ascii_case("ntdll.dll"));
+            let heap = if in_ntdll && reason.starts_with("Exception 0x80000003") {
+                "; probably heap corruption found by Windows, build with sanitizers [\"address\"] to find its origin"
+            } else {
+                ""
+            };
+            format!("crashed: {what}{reason}{at}{heap}")
+        }
+        DebugState::Exited => {
+            // Only when some breakpoint did resolve: the others are listed as unresolved.
+            if has_breakpoints && o.unresolved_breakpoints.is_empty() {
+                notes.push("no breakpoint stopped it: line not reached, or `if`/`ignore` never met".into());
+            }
+            match o.exit_status {
+                Some(code) => format!("program exited with status {code} (no crash)"),
+                None => "program finished; see transcript".into(),
+            }
+        }
+    };
+    if notes.is_empty() {
+        text
+    } else {
+        format!("{text} (warning: {})", notes.join("; "))
+    }
+}
+
+/// `: index out of bounds: ...` from the panic the program printed.
+fn panic_message(output: &str) -> String {
+    let mut lines = output.lines().skip_while(|l| !l.contains(" panicked at "));
+    lines
+        .nth(1)
+        .map(|l| format!(": {}", l.trim()))
+        .filter(|l| l.len() > 2)
+        .unwrap_or_default()
+}
+
+/// What the program printed between `run` and the first stop.
+fn program_output(stdout: &str) -> String {
+    let is_process_line = |l: &str, what: &str| {
+        l.strip_prefix("Process ")
+            .and_then(|r| r.split_once(' '))
+            .is_some_and(|(pid, rest)| pid.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(what))
+    };
+    stdout
+        .lines()
+        .skip_while(|l| *l != "(lldb) run")
+        .skip(1)
+        .take_while(|l| !l.starts_with("(lldb) ") && !is_process_line(l, "stopped"))
+        .filter(|l| !is_process_line(l, "launched") && !is_process_line(l, "exited"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_matches('\n')
+        .to_string()
+}
+
+/// Split the transcript where the caller's `commands` begin: after Anvil's own `frame variable`.
+/// The structured fields describe the stop before them, whatever `continue` or `step` do later.
+fn split_at_commands(stdout: &str) -> (&str, &str) {
+    let mut offset = 0;
+    let mut inspected = false;
+    let mut ran = false;
+    for line in stdout.split_inclusive('\n') {
+        let t = line.trim_end();
+        if inspected && t.starts_with("(lldb) ") {
+            return stdout.split_at(offset);
+        }
+        ran |= t == "(lldb) run";
+        inspected |= ran && t == "(lldb) frame variable";
+        offset += line.len();
+    }
+    (stdout, "")
+}
+
+/// Commands LLDB never ran: in batch mode it stops at the first one that fails.
+fn commands_not_run<'a>(commands: &'a [String], transcript: &str) -> &'a [String] {
+    let mut echoed = transcript
+        .lines()
+        .filter_map(|l| l.strip_prefix("(lldb) "))
+        .map(str::trim);
+    let ran = commands.iter().take_while(|c| echoed.any(|e| e == c.trim())).count();
+    &commands[ran..]
+}
+
+/// Rust's standard library puts its source paths (`/rustc/<hash>/library/...`) in every binary.
+fn is_rust_program(program: &Path) -> bool {
+    std::fs::read(program).is_ok_and(|bytes| bytes.windows(7).any(|w| w == b"/rustc/"))
 }
 
 /// LLDB relays the program's output through a pseudoconsole, which adds cursor escapes and
@@ -321,19 +527,28 @@ fn clean_transcript(raw: &str) -> String {
 pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) -> Result<DebugReport, String> {
     let program = resolve_program(&req.program, &req.cwd)?;
     let lldb = require_tool(layout, "lldb")?;
-    let warnings: Vec<String> = path_fallback_warning(layout, "lldb", &lldb).into_iter().collect();
+    let mut warnings: Vec<String> = path_fallback_warning(layout, "lldb", &lldb).into_iter().collect();
     // Use a TempDir + closed file so Windows never hits a sharing violation when LLDB opens stdin.
-    let _stdin_dir = match &req.stdin {
-        Some(text) => {
-            let dir = tempfile::tempdir().map_err(|e| format!("failed to create stdin temp dir for lldb: {e}"))?;
-            let path = dir.path().join("stdin.txt");
-            std::fs::write(&path, text.as_bytes()).map_err(|e| format!("failed to write stdin temp file: {e}"))?;
-            Some((dir, path))
-        }
-        None => None,
+    // Without `stdin` the program gets an empty one, as in `run_program`: LLDB's pseudoconsole never
+    // reaches end of file, so a program that reads it would hang until the timeout.
+    let stdin_dir = tempfile::tempdir().map_err(|e| format!("failed to create stdin temp dir for lldb: {e}"))?;
+    let stdin_file = stdin_dir.path().join("stdin.txt");
+    std::fs::write(&stdin_file, req.stdin.as_deref().unwrap_or_default())
+        .map_err(|e| format!("failed to write stdin temp file: {e}"))?;
+    let stderr_file = stdin_dir.path().join("stderr.txt");
+    std::fs::write(&stderr_file, "").map_err(|e| format!("failed to create stderr temp file: {e}"))?;
+    let own_lldb = lldb.source == ToolchainSource::Anvil;
+    let rust = own_lldb && is_rust_program(&program);
+    let setup = DebugSetup {
+        stdin_file: Some(stdin_file),
+        stderr_file: Some(stderr_file.clone()),
+        rust_formatters: Some(layout.toolchains_dir().join("rust/lib/rustlib/etc/lldb_lookup.py"))
+            .filter(|p| rust && p.is_file()),
+        // With breakpoints the caller chose where to stop; a caught panic must not come first.
+        break_on_panic: rust && req.breakpoints.is_empty(),
+        select_user_frame: own_lldb,
     };
-    let stdin_path = _stdin_dir.as_ref().map(|(_, p)| p.as_path());
-    let args = lldb_args(req, &program, stdin_path);
+    let args = lldb_args(req, &program, &setup);
     let mut cmd = Command::new(&lldb.path);
     cmd.args(&args).current_dir(&req.cwd);
     if lldb.source == ToolchainSource::Anvil {
@@ -342,31 +557,92 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
     let out = ctx
         .run(&mut cmd, req.timeout, "lldb", None)
         .map_err(|e| format!("failed to run lldb: {e}"))?;
-    let raw_transcript = clean_transcript(&format!("{}\n{}", out.stdout, out.stderr));
-    let mut outcome = parse_lldb(&raw_transcript);
+    let stdout = clean_transcript(&out.stdout);
+    let stderr = clean_transcript(&out.stderr);
+    let program_stderr = std::fs::read(&stderr_file).unwrap_or_default();
+    let program_stderr = clean_text(&String::from_utf8_lossy(&program_stderr));
+    let mut raw_transcript = format!("{stdout}\n{stderr}");
+    if !program_stderr.trim().is_empty() {
+        raw_transcript.push_str(&format!("\n[program stderr]\n{program_stderr}"));
+    }
+    let (before, after) = if req.commands.is_empty() {
+        (stdout.as_str(), "")
+    } else {
+        split_at_commands(&stdout)
+    };
+    // The prompt line ends the variables: LLDB's errors all come on stderr, after everything else.
+    let mut outcome = parse_lldb(&format!("{before}\n(lldb) errors\n{stderr}"));
+    // LLDB reports the launch late: a program killed by the timeout did run.
+    outcome.launched |= out.timed_out() && stdout.lines().any(|l| l == "(lldb) run");
     if !ctx.verbose {
         outcome.shorten_backtrace();
+        outcome.shorten_variables();
     }
-    let summary = debug_summary(&outcome, out.timed_out(), out.cancelled, req.timeout);
-    let omit_transcript = !ctx.verbose
-        && outcome.launched
-        && !outcome.backtrace.is_empty()
-        && req.commands.is_empty()
-        && !out.timed_out()
-        && !out.cancelled;
-    let (transcript, truncated, transcript_omitted) = if omit_transcript {
-        (String::new(), false, !raw_transcript.trim().is_empty())
+    let state = debug_state(&outcome, setup.break_on_panic, out.timed_out(), out.cancelled);
+    let printed = format!("{}\n{}", program_output(&stdout), program_stderr.trim_end());
+    let printed = printed.trim_matches('\n');
+    let mut summary = debug_summary(&outcome, state, !req.breakpoints.is_empty(), printed, req.timeout);
+    if state == DebugState::NotLaunched && raw_transcript.to_ascii_lowercase().contains("0xc0000135") {
+        if let Some(what) = missing_dll_message(layout, &program, &req.cwd, true) {
+            summary = format!("program could not start: DLL not found: {what}");
+        }
+    }
+    if !after.is_empty() {
+        let end = parse_lldb(after);
+        let end_state = debug_state(&end, false, false, false);
+        match (end_state, end.exit_status) {
+            (_, Some(code)) => summary.push_str(&format!("; after `commands`: exited with status {code}")),
+            (DebugState::NotLaunched, _) => {}
+            _ => summary.push_str(&format!(
+                "; after `commands`: {}",
+                debug_summary(&end, end_state, false, "", req.timeout)
+            )),
+        }
+    }
+    let stopped = !outcome.backtrace.is_empty();
+    if stopped {
+        let missed = commands_not_run(&req.commands, after);
+        // The last one that ran is the one that failed (or resumed a program that then ended).
+        if !missed.is_empty() {
+            warnings.push(format!(
+                "LLDB stopped at a failed command or at the end of the program; not run: {}",
+                missed.join("; ")
+            ));
+        }
+    }
+    let settled = outcome.launched && !out.timed_out() && !out.cancelled;
+    let shown = if ctx.verbose || !settled {
+        raw_transcript.clone()
+    } else if stopped && !req.commands.is_empty() {
+        let errors: Vec<&str> = stderr
+            .lines()
+            .filter(|l| !l.contains("Command requires a process which is currently stopped"))
+            .collect();
+        format!("{after}\n{}", errors.join("\n"))
     } else {
-        let limit = if ctx.verbose {
-            VERBOSE_OUTPUT_CHARS
-        } else {
-            DEBUG_TRANSCRIPT_CHARS
-        };
-        let (t, trunc) = truncate_tail(raw_transcript.trim(), limit);
-        (t, trunc, false)
+        String::new()
     };
+    let limit = if ctx.verbose {
+        VERBOSE_OUTPUT_CHARS
+    } else {
+        DEBUG_TRANSCRIPT_CHARS
+    };
+    let (transcript, cut) = truncate_tail(shown.trim(), limit);
+    let output_limit = match state {
+        _ if ctx.verbose || !settled => 0, // already in the transcript
+        DebugState::Exited => DEBUG_TRANSCRIPT_CHARS,
+        _ => DEBUG_OUTPUT_CHARS,
+    };
+    let (program_output, output_cut) = if output_limit == 0 {
+        (String::new(), false)
+    } else {
+        truncate_middle(printed, output_limit)
+    };
+    let truncated = cut || output_cut;
+    let transcript_omitted = !ctx.verbose && settled;
     Ok(DebugReport {
-        ok: outcome.launched && !out.timed_out() && !out.cancelled,
+        ok: settled,
+        state,
         summary,
         program,
         outcome,
@@ -374,6 +650,7 @@ pub fn run_debug(layout: &InstallLayout, req: &DebugRequest, ctx: &CallContext) 
         timed_out: out.timed_out(),
         cancelled: out.cancelled,
         duration_ms: out.elapsed.as_millis() as u64,
+        program_output,
         transcript,
         truncated,
         transcript_omitted,
@@ -390,6 +667,67 @@ mod tests {
         assert_eq!(clean_transcript(raw), "(lldb) run\nindex is 6\nnote: x\nkept  \n");
     }
 
+    fn summary_of(transcript: &str, has_breakpoints: bool) -> (DebugState, String) {
+        let o = parse_lldb(transcript);
+        let state = debug_state(&o, false, false, false);
+        let s = debug_summary(&o, state, has_breakpoints, "", Duration::from_secs(1));
+        (state, s)
+    }
+
+    #[test]
+    fn only_exceptions_are_called_crashes() {
+        let stop = |reason: &str| {
+            format!(
+                "Process 1 stopped\n* thread #1, stop reason = {reason}\n    frame #0: 0x01 a.exe`main at a.c:10:3\n"
+            )
+        };
+        let (state, s) = summary_of(&stop("step over"), true);
+        assert_eq!(
+            (state, s.as_str()),
+            (DebugState::Stopped, "stopped (step over) in main (a.c:10)")
+        );
+        let (state, s) = summary_of(
+            &stop("Exception 0xc0000005 encountered at address 0x1: Access violation"),
+            true,
+        );
+        assert_eq!(state, DebugState::Crashed);
+        assert!(s.starts_with("crashed: Exception 0xc0000005"), "{s}");
+    }
+
+    #[test]
+    fn breakpoints_that_never_stop_or_cannot_be_evaluated_are_reported() {
+        let exited = "Process 1 launched: 'a.exe'\nProcess 1 exited with status = 0 (0x00000000)\n";
+        assert!(summary_of(exited, true).1.contains("no breakpoint stopped it"));
+        assert!(!summary_of(exited, false).1.contains("breakpoint"));
+
+        let bad = concat!(
+            "* thread #1, stop reason = breakpoint 1.1\n",
+            "    frame #0: 0x01 a.exe`main at a.c:10:3\n",
+            "(lldb) frame variable\n(int) i = 0\n",
+            "error: stopped due to an error evaluating condition of breakpoint 1.1: \"nosuch == 1\"\n",
+            "error: <user expression 0>:1:1: use of undeclared identifier 'nosuch'\n",
+            "    1 | nosuch == 1\n      | ^~~~~~\n",
+        );
+        let bad = format!("Process 1 stopped\n{bad}");
+        assert_eq!(parse_lldb(&bad).variables, ["(int) i = 0"]);
+        let s = summary_of(&bad, true).1;
+        assert!(s.contains("invalid condition") && s.contains("nosuch"), "{s}");
+    }
+
+    #[test]
+    fn structured_fields_come_from_the_stop_before_the_commands() {
+        let stdout = "(lldb) run\nhello\nProcess 7 launched: 'a.exe' (x86_64)\nProcess 7 stopped\n(lldb) thread backtrace\n(lldb) frame variable\n(int) i = 0\n(lldb) p i\n(int) 0\n";
+        let (before, after) = split_at_commands(stdout);
+        assert!(before.ends_with("(int) i = 0\n"));
+        assert_eq!(after, "(lldb) p i\n(int) 0\n");
+        assert_eq!(program_output(stdout), "hello");
+        let commands = ["p i".to_string(), "p nosuch".to_string(), "bt".to_string()];
+        assert_eq!(
+            commands_not_run(&commands, "(lldb) p i\n(lldb) p nosuch\n"),
+            ["bt".to_string()]
+        );
+    }
+
     #[test]
     fn lldb_arguments_cover_breakpoints_and_crashes() {
         let mut env = BTreeMap::new();
@@ -404,7 +742,11 @@ mod tests {
             commands: vec!["p total".into()],
             timeout: Duration::from_secs(5),
         };
-        let args = lldb_args(&req, Path::new("C:\\w\\app.exe"), Some(Path::new("C:\\tmp\\in.txt")));
+        let setup = DebugSetup {
+            stdin_file: Some(PathBuf::from("C:\\tmp\\in.txt")),
+            ..DebugSetup::default()
+        };
+        let args = lldb_args(&req, Path::new("C:\\w\\app.exe"), &setup);
         let joined = args.join(" | ");
         assert!(
             joined.starts_with(
@@ -429,7 +771,7 @@ mod tests {
             commands: vec![],
             ..req
         };
-        let args = lldb_args(&no_bp, Path::new("app.exe"), None);
+        let args = lldb_args(&no_bp, Path::new("app.exe"), &DebugSetup::default());
         assert_eq!(args.iter().filter(|a| *a == "-o").count(), 1, "only `run`: {args:?}");
 
         // Quotes, backslashes, and newlines in breakpoints stay safely escaped inside LLDB strings.
@@ -460,6 +802,14 @@ mod tests {
         assert_eq!(
             breakpoint_command("src/main.cpp:42 ignore 10 if ptr == 0"),
             r#"breakpoint set --file "src/main.cpp" --line 42 --ignore-count 10 --condition "ptr == 0""#
+        );
+        assert_eq!(
+            breakpoint_command("src/main.cpp:42 if i > 3 ignore 2"),
+            r#"breakpoint set --file "src/main.cpp" --line 42 --ignore-count 2 --condition "i > 3""#
+        );
+        assert_eq!(
+            breakpoint_command(r"C:\a\main.cpp:42:7 if i > 3"),
+            r#"breakpoint set --file "C:\\a\\main.cpp" --line 42 --column 7 --condition "i > 3""#
         );
         // Folder containing `if` / `ignore` words must not split before `:line`.
         assert_eq!(

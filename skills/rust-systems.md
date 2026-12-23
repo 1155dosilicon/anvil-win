@@ -16,7 +16,8 @@ description: Build, test, lint and debug Rust on Windows x86_64 with Anvil (offl
    Fix the first compiler error first; errors are prioritized ahead of warnings.
 2. `build` returns built binary paths in `output` (or `executables`); pass them
    directly to `run_program` (`stdin`, `env`) or `debug_run` (`stdin`, `env`,
-   `breakpoints`, `commands`; reports `unresolved_breakpoints`).
+   `breakpoints`, `commands`; reports `unresolved_breakpoints`). Without breakpoints
+   `debug_run` stops at a Rust panic, with the locals of your frame.
 3. Use `lsp_hover(expand_macro: true)` to expand Rust macros/derives offline via
    `rust-analyzer` (`RUST_SRC_PATH` is preconfigured without `rustup`), plus
    `lsp_implementation`, `lsp_type_definition`, `lsp_call_hierarchy` — pass

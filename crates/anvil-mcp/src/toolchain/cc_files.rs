@@ -8,7 +8,7 @@ use anvil_core::InstallLayout;
 use anvil_env::dispatch::ToolEnv;
 use anvil_env::process::Captured;
 
-use crate::diag::{absolutize_diagnostics, parse_clang_diagnostics};
+use crate::diag::{absolutize_diagnostics, parse_clang_diagnostics, CompilerDiagnostic};
 
 use super::artifacts::{crt_mix_warnings, standalone_warning};
 use super::cc_build::{is_cpp_source, is_nasm_source, normalize_sanitizers, CcBuildRequest, DEFAULT_CC_FLAGS};
@@ -369,6 +369,76 @@ fn compile_nasm_files(
     Ok(finish_report(ctx, parts))
 }
 
+fn is_c_source(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "c")
+}
+
+/// `-std=c++23` / `-std=gnu++20` (`cpp`) or `-std=c17` / `-std=gnu11` (not `cpp`).
+fn is_std_flag(arg: &str, cpp: bool) -> bool {
+    arg.strip_prefix("-std=").is_some_and(|std| std.contains("++") == cpp)
+}
+
+enum CObjects {
+    Built(Vec<CompilerDiagnostic>),
+    Failed(Box<ToolchainRunReport>),
+}
+
+/// Compile the `.c` files of a C + C++ build with `clang`, replacing them in `inputs` with objects.
+fn compile_c_objects(
+    layout: &InstallLayout,
+    req: &CcBuildRequest,
+    inputs: &mut [PathBuf],
+    sanitizers: &[String],
+    objects_dir: &Path,
+    ctx: &CallContext,
+) -> Result<CObjects, String> {
+    let clang = require_tool(layout, "clang")?;
+    let mut all = Vec::new();
+    for (i, input) in inputs.iter_mut().enumerate().filter(|(_, f)| is_c_source(f)) {
+        let object = objects_dir.join(format!("{i}.o"));
+        let mut args: Vec<String> = DEFAULT_CC_FLAGS.iter().map(|f| f.to_string()).collect();
+        // Link-only flags are of no use here and would only warn.
+        args.push("-Wno-unused-command-line-argument".into());
+        if wants_default_debug_info(&req.extra_args) {
+            args.push("-g".into());
+        }
+        if !sanitizers.is_empty() {
+            args.push(format!("-fsanitize={}", sanitizers.join(",")));
+            args.push("-fno-omit-frame-pointer".into());
+        }
+        let mut extra = req.extra_args.iter();
+        while let Some(arg) = extra.next() {
+            if arg == "-o" {
+                extra.next();
+            } else if !is_std_flag(arg, true) && !(arg.starts_with("-o") && arg.len() > 2) {
+                args.push(arg.clone());
+            }
+        }
+        args.extend(["-c".into(), input.display().to_string()]);
+        args.extend(["-o".into(), object.display().to_string()]);
+        let mut cmd = Command::new(&clang.path);
+        cmd.args(&args).current_dir(&req.workspace);
+        if clang.source == ToolchainSource::Anvil {
+            ToolEnv::for_layout(layout).apply(&mut cmd);
+        }
+        apply_extra_env(&mut cmd, &req.env);
+        let out = ctx
+            .run(&mut cmd, req.timeout, "clang", None)
+            .map_err(|e| format!("failed to run clang: {e}"))?;
+        let mut diagnostics = parse_clang_diagnostics(&format!("{}\n{}", out.stdout, out.stderr));
+        absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+        all.append(&mut diagnostics);
+        if !out.success() {
+            let mut parts = RunParts::new("clang", "clang", clang.source, &req.workspace).captured(&out, req.timeout);
+            parts.command = full_command(&clang.path, &args);
+            parts.diagnostics = all;
+            return Ok(CObjects::Failed(Box::new(finish_report(ctx, parts))));
+        }
+        *input = object;
+    }
+    Ok(CObjects::Built(all))
+}
+
 pub(super) fn compile_cc_files(
     layout: &InstallLayout,
     req: &CcBuildRequest,
@@ -461,14 +531,32 @@ pub(super) fn compile_cc_files(
                 .map(|a| a.to_string()),
         );
     }
-    args.extend(abs_files.iter().map(|f| f.display().to_string()));
+    // `clang++` would compile `.c` files as C++ and reject valid C: build those with `clang` first.
+    let mixed = is_cpp && !compile_only && abs_files.iter().any(|f| is_c_source(f));
+    let mut inputs = abs_files.clone();
+    let objects_dir;
+    let mut c_diagnostics = Vec::new();
+    if mixed {
+        objects_dir = tempfile::tempdir().map_err(|e| format!("failed to create a directory for C objects: {e}"))?;
+        match compile_c_objects(layout, req, &mut inputs, &sanitizers, objects_dir.path(), ctx)? {
+            CObjects::Built(diagnostics) => c_diagnostics = diagnostics,
+            CObjects::Failed(report) => return Ok(*report),
+        }
+    }
+    args.extend(inputs.iter().map(|f| f.display().to_string()));
     if req.output.is_some() || extra_out.is_none() {
         if let Some(out) = &out_path {
             args.push("-o".into());
             args.push(out.display().to_string());
         }
     }
-    args.extend(req.extra_args.iter().cloned());
+    // With both languages, `-std=c17` was meant for the C files.
+    args.extend(
+        req.extra_args
+            .iter()
+            .filter(|a| !(mixed && is_std_flag(a, false)))
+            .cloned(),
+    );
 
     if let Some(out) = &out_path {
         ensure_output_parent(out)?;
@@ -506,6 +594,7 @@ pub(super) fn compile_cc_files(
     let combined_out = format!("{}\n{}", out.stdout, out.stderr);
     let mut diagnostics = parse_clang_diagnostics(&combined_out);
     absolutize_diagnostics(&mut diagnostics, &[&req.workspace]);
+    diagnostics.splice(0..0, c_diagnostics);
 
     let ok = out.success();
     let output = out_path.filter(|p| ok && p.is_file());

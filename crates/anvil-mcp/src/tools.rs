@@ -12,11 +12,14 @@ use anvil_lsp::{attach_location_snippets, resolve_symbol_column, CallDirection, 
 use serde_json::{json, Value};
 
 use crate::toolchain::{
-    list_cached_crates, run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug, run_program, CallContext,
-    CargoRequest, CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest, ProgramRequest,
+    configured_build_type, list_cached_crates, run_cargo, run_cc_build, run_cc_lint_format, run_cc_test, run_debug,
+    run_program, CallContext, CargoRequest, CcBuildRequest, CcLintFormatRequest, CcTestRequest, DebugRequest,
+    ProgramRequest,
 };
 
 const MAX_REFS: usize = 100;
+/// Diagnostics returned per file by `lsp_diagnostics` (errors first).
+const MAX_LSP_DIAGNOSTICS: usize = 40;
 /// Workspace symbol search results kept (ranked best first).
 const MAX_WORKSPACE_SYMBOLS: usize = 50;
 /// Default byte cap on `rust-analyzer/expandMacro` output (full output with `verbose: true`).
@@ -160,10 +163,28 @@ fn annotations(title: &str, read_only: bool, destructive: bool, idempotent: bool
     })
 }
 
-const VERBOSE_PROP: &str = "Full raw stdout/stderr.";
+const VERBOSE_PROP: &str = "More raw stdout/stderr.";
 const MODE_PROP: &str = "check = only report; fix = rewrite the files.";
 /// One topic per embedded guide; a unit test keeps it in sync with `agent_skills::managed_names()`.
 const GUIDE_READ_DESC: &str = "Read a built-in Anvil guide (same content as synced skills; skip if already loaded): anvil-toolkit (setup/MCP), rust-systems (Rust), c-modern (C), cpp-modern (C++), cmake-ninja-debug (CMake/Ninja/LLDB).";
+
+/// Leave out what only an editor needs: rust-analyzer repeats every note of a diagnostic as a
+/// separate `hint` pointing back to it, and the parent already lists them in `related`.
+/// Returns what to show and how many real diagnostics were left out.
+fn compact_lsp_diagnostics(mut items: Vec<anvil_lsp::DiagnosticItem>) -> (Vec<anvil_lsp::DiagnosticItem>, usize) {
+    items.retain(|d| !(d.severity == "hint" && d.related.iter().any(|r| r.ends_with(": original diagnostic"))));
+    if items.len() <= MAX_LSP_DIAGNOSTICS {
+        return (items, 0);
+    }
+    items.sort_by_key(|d| match d.severity.as_str() {
+        "error" => 0,
+        "warning" => 1,
+        _ => 2,
+    });
+    let omitted = items.len() - MAX_LSP_DIAGNOSTICS;
+    items.truncate(MAX_LSP_DIAGNOSTICS);
+    (items, omitted)
+}
 
 fn env_prop() -> Value {
     json!({
@@ -407,7 +428,7 @@ impl ToolRegistry {
             }),
             json!({
                 "name": "debug_run",
-                "description": "Debug an .exe under LLDB (batch): find where it crashes or stop at breakpoints. Returns stop_reason, backtrace, frame-0 variables, unresolved_breakpoints.",
+                "description": "Debug an .exe under LLDB (batch): find where it crashes or stop at breakpoints. Returns state, backtrace, user-frame variables, program_output, unresolved_breakpoints.",
                 "annotations": annotations("Debug with LLDB", false, true, false),
                 "inputSchema": {
                     "type": "object",
@@ -862,7 +883,7 @@ impl ToolRegistry {
             }
             None => None,
         };
-        Ok(CcBuildRequest {
+        let mut req = CcBuildRequest {
             workspace,
             files,
             output,
@@ -876,7 +897,14 @@ impl ToolRegistry {
             extra_args: string_vec_checked(args, "extra_args")?,
             env: env_map_checked(args, "env")?,
             timeout: timeout_arg(args, 180),
-        })
+        };
+        // A directory configured as Release stays Release until told otherwise.
+        if str_arg(args, "build_type").is_none() && req.files.is_empty() {
+            if let Some(cached) = configured_build_type(&req) {
+                req.build_type = cached;
+            }
+        }
+        Ok(req)
     }
 
     fn call_cc_build(&self, args: &Value, ctx: &CallContext) -> ToolCallOutcome {
@@ -1187,14 +1215,19 @@ impl ToolRegistry {
                                 any_busy = self.lsp.busy(&path);
                             }
                         }
-                        per_file.push(json!({
+                        let (shown, omitted) = compact_lsp_diagnostics(res.items);
+                        let mut entry = json!({
                             "file": path,
                             "complete": res.complete,
-                            "count": res.items.len(),
+                            "count": shown.len() + omitted,
                             "error_count": errors,
                             "warning_count": warnings,
-                            "diagnostics": res.items
-                        }));
+                            "diagnostics": shown
+                        });
+                        if omitted > 0 {
+                            entry["omitted"] = json!(omitted);
+                        }
+                        per_file.push(entry);
                     }
                     Err(anvil_lsp::LspError::Cancelled) => return ToolCallOutcome::err("request cancelled"),
                     Err(e) if !multi => return ToolCallOutcome::err(e.to_string()),
@@ -1243,15 +1276,19 @@ impl ToolRegistry {
             Ok(res) => {
                 let errors = res.items.iter().filter(|d| d.severity == "error").count();
                 let warnings = res.items.iter().filter(|d| d.severity == "warning").count();
+                let (shown, omitted) = compact_lsp_diagnostics(res.items);
                 let mut payload = json!({
                     "ok": true,
                     "file": path,
                     "complete": res.complete,
-                    "count": res.items.len(),
+                    "count": shown.len() + omitted,
                     "error_count": errors,
                     "warning_count": warnings,
-                    "diagnostics": res.items
+                    "diagnostics": shown
                 });
+                if omitted > 0 {
+                    payload["omitted"] = json!(omitted);
+                }
                 let busy = if res.complete {
                     None
                 } else {
