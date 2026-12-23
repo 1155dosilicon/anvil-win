@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.5
 `cargo clean` that works after `lsp_*` calls, and less noise in ASan, clippy and crate-cache responses.
 - **MCP (`anvil-mcp`):**
   - `rust_cargo` gains `clean`, which first stops the workspace's rust-analyzer. Its proc-macro server keeps derive DLLs (`serde_derive-*.dll`) in `target` loaded, so `cargo clean` or deleting the project failed with `Access is denied (os error 5)` until the server had been idle for 10 minutes. If another process (an editor's rust-analyzer) holds the file, the warning names it.
